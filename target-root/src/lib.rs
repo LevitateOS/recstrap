@@ -221,6 +221,31 @@ pub fn blkid_tag(device: &Path, tag: &str) -> io::Result<Option<String>> {
     Ok((!value.is_empty()).then_some(value))
 }
 
+/// A tag blkid reads by low-level probing of `device` itself (`blkid -p`),
+/// never from a cache: what the partition table says (`PART_ENTRY_TYPE`,
+/// `PART_ENTRY_UUID`) as well as the signature on it. Needs read access to
+/// the raw device (root). `None` when the device has no such tag.
+pub fn blkid_probe_tag(device: &Path, tag: &str) -> io::Result<Option<String>> {
+    let mut command = Command::new("blkid");
+    command.args(["-p", "-s", tag, "-o", "value"]).arg(device);
+    let output = command
+        .output()
+        .map_err(|err| io::Error::new(err.kind(), format!("running 'blkid': {err}")))?;
+    if output.status.code() == Some(2) {
+        return Ok(None);
+    }
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "'{}' failed ({}): {}",
+            command_text(&command),
+            status_text(output.status),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!value.is_empty()).then_some(value))
+}
+
 /// The block device whose blkid `tag` (`PARTUUID`, `UUID`, `LABEL`) is
 /// `value`. blkid probes the kernel's partition list itself (`-c /dev/null`:
 /// no cache), so this needs no udev and no `/dev/disk` links. `None` when no

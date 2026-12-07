@@ -47,6 +47,9 @@ pub enum Code {
     UnsafeTargetPath = 34,
     BootDeviceMismatch = 35,
     FstabConflict = 36,
+    /// The target's `/boot` is not an EFI system partition (vfat with the ESP
+    /// partition type).
+    NotEsp = 37,
 }
 
 impl Code {

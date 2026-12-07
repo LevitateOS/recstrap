@@ -33,6 +33,8 @@ pub enum Section {
     Passwords,
     /// A desktop system's display manager logging a user in by itself.
     Autologin,
+    /// The login screen offering a guest session without a password.
+    Guest,
     /// systemd-boot, the boot entries and the installed kernel (recab init).
     Boot,
     MachineId,
@@ -327,6 +329,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         || !request.users.is_empty()
         || machine_id
         || request.autologin.is_some()
+        || request.guest
         || !request.services.is_empty();
     if personalization && !root.is_file(SETUP_PROGRAM) {
         return Err(unavailable(
@@ -541,6 +544,28 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         );
     }
 
+    if request.guest {
+        if !target.desktop {
+            return Err(unavailable(
+                "only a system with a desktop has a login screen that offers a guest session",
+                "leave --guest out on the base system, or install from the release medium, which installs the default software set",
+            ));
+        }
+        // As for automatic login: the default set brings the login screen;
+        // a target that already has its desktop must have it now.
+        if target.default_set.is_empty() && !root.has_program("reclogind") {
+            return Err(unavailable(
+                "the target has no login screen (reclogin), whose guest session this turns on",
+                "install the default software set (recipe --system --root <target> install ...) first",
+            ));
+        }
+        b.setup(
+            Section::Guest,
+            "Offer a guest session without a password on the login screen",
+            &["guest", "on"],
+        );
+    }
+
     if machine_id {
         b.setup(
             Section::MachineId,
@@ -638,11 +663,33 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
             .fix("mount the EFI system partition at the target's /boot"));
         }
         if !target.boot_is_mountpoint {
-            warnings.push(format!(
-                "{} is not a mount point; the EFI system partition belongs there",
-                root.display("/boot")
-            ));
+            return Err(Error::new(
+                Code::NotMountPoint,
+                format!(
+                    "'{}' is not a mount point; mount the EFI system partition there",
+                    root.display("/boot")
+                ),
+            )
+            .fix("mount the EFI system partition (vfat) at the target's /boot, then plan again"));
         }
+        // The install-level ESP check `recab init` runs too: vfat, and the
+        // partition type of an EFI system partition unless --esp-type-any.
+        let esp = recboot::esp::check(&root.resolve("boot")?, recboot::esp::Level::Install, boot.esp_type_any)
+            .map_err(|e| {
+                if recboot::is_refused(&e) {
+                    Error::new(Code::NotEsp, format!("{e:#}")).fix(format!(
+                        "mount the EFI system partition at the target's /boot; for firmware that boots a plain FAT partition, pass {}",
+                        recboot::ESP_TYPE_ANY_FLAG
+                    ))
+                } else {
+                    Error::new(
+                        Code::NotEsp,
+                        format!("cannot check the EFI system partition at '{}': {e:#}", root.display("/boot")),
+                    )
+                    .fix("run recsetup as root on the live medium, with the target's /boot mounted, then plan again")
+                }
+            })?;
+        warnings.extend(esp.warnings);
 
         let options = boot.options.clone().unwrap_or_default();
         let mut argv: Vec<String> =
@@ -781,6 +828,16 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                     );
                 }
             }
+        }
+        if boot.esp_type_any {
+            argv.push(recboot::ESP_TYPE_ANY_FLAG.into());
+        }
+        if boot.take_fallback {
+            argv.push(recboot::TAKE_FALLBACK_FLAG.into());
+            warnings.push(format!(
+                "{} given: if EFI/BOOT/BOOTX64.EFI on the ESP belongs to another system, recab init moves it aside (renamed, not deleted) and puts this system's loader there",
+                recboot::TAKE_FALLBACK_FLAG
+            ));
         }
         argv.extend(["--kernel".into(), kernel.display().to_string()]);
         if let Some(initrd) = &initrd {

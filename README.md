@@ -181,6 +181,18 @@ boot devices against it, comparing device numbers so `/dev/disk/by-*` names and
 other symlinks work: `--root-device` (mutable) or `--slot-a` (A/B) must be the
 partition mounted at `--root`, and `--slot-b` must not be (E035). The ESP may
 be on another disk.
+The boot step needs the EFI system partition at the target's `/boot`, and `plan`
+runs the same check `recab init` runs (`recboot::esp::check`, install level)
+before the boot step: `/boot` must be a separate mount point (E011 otherwise; this
+was a warning before) and vfat with the partition type of an EFI system partition,
+GPT `c12a7328-f81f-11d2-ba4b-00a0c93ec93b` or MBR `0xef` (E037 otherwise, with
+what is there and the way forward). `--esp-type-any` (`"esp_type_any": true`)
+accepts a vfat of another type, for firmware that starts from a plain FAT
+partition; the plan carries a warning. `--take-fallback` (`"take_fallback": true`)
+lets `recab init` move another system's `EFI/BOOT/BOOTX64.EFI` aside (renamed, never
+deleted) and put this system's loader there. Both are boot request fields, are
+passed on to `recab init` in both modes, and may be added when resuming a request,
+like `--slot-b-erase`.
 The initramfs it installs defaults, on both init systems, to the installed
 system's own (`boot/initramfs-installed.img` on the live medium, built by the
 release from the rootfs the ISO installs); the live medium's `boot/initramfs.img`
@@ -227,10 +239,10 @@ one by these rules, in order:
    the steps that did not run. `--boot-unfinished` installs the boot loader
    anyway; finish the configuration on the booted system.
 6. A different request that leaves behind what the unfinished one did
-   (autologin it no longer asks for, a root password it no longer sets, a user
-   it drops or changes): refused, each item with the command that undoes it.
-   `--keep-earlier` keeps them as warnings. `--restart` undoes nothing, so it
-   is refused too. A boot-only request (no configuration in it) is not compared.
+   (autologin it no longer asks for, a guest session it no longer turns on, a
+   root password it no longer sets, a user it drops or changes): refused, each
+   item with the command that undoes it. `--keep-earlier` keeps them as
+   warnings. `--restart` undoes nothing, so it is refused too. A boot-only request (no configuration in it) is not compared.
 7. Otherwise the new request replaces the unfinished one with a warning; steps
    it repeats unchanged are skipped, changed ones run. `--restart` runs every
    step instead.

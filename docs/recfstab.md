@@ -62,8 +62,15 @@ recfstab [OPTIONS] <ROOT>
 PARTUUID=a1b2c3d4-...    /         ext4    defaults    0    1
 
 # /dev/vda1
-PARTUUID=ab12cd34-...    /boot     vfat    defaults    0    2
+PARTUUID=ab12cd34-...    /boot     vfat    umask=0077    0    0
 ```
+
+Each entry keeps the options the filesystem is mounted with now, minus the ones the
+kernel adds by itself (`rw`, `seclabel`, btrfs `subvolid=`). A vfat mounted at `/boot`,
+`/efi` or `/boot/efi` is the EFI system partition: its `fmask=`/`dmask=`/`umask=`
+options are replaced with `umask=0077`, so only root can read the kernels,
+initramfs images and `loader/random-seed` on it. `recpart apply` mounts the ESP
+with the same option.
 
 ## What It Does
 

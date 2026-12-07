@@ -13,7 +13,8 @@
 //! 5. A boot request over an unfinished configuration request: refused unless
 //!    `--boot-unfinished`.
 //! 6. A different request with configuration in it that leaves behind what the
-//!    earlier one did (autologin, a root password, a user it drops or changes):
+//!    earlier one did (autologin, the guest session, a root password, a user it
+//!    drops or changes):
 //!    refused unless `--keep-earlier`, also with `--restart`, which undoes
 //!    nothing. A boot-only request is not compared.
 //! 7. Otherwise the new request replaces the saved one; the finished commands
@@ -57,11 +58,22 @@ fn fail(message: impl Into<String>) -> Error {
         "check the target's /{PROGRESS_DIR}: it must be a root-owned directory that only root can write"
     ))
 }
-// Media/device paths may change when resuming the same target. Recab owns
-// validation of their actual partition identities and frozen artifact hashes.
+// Media/device paths may change when resuming the same target, and the boot
+// overrides (--slot-b-erase, --esp-type-any, --take-fallback) are added after a
+// refusal. Recab owns validation of the actual partition identities and frozen
+// artifact hashes.
 fn identity(mut request: serde_json::Value) -> serde_json::Value {
     if let Some(boot) = request.get_mut("boot").and_then(|b| b.as_object_mut()) {
-        for path in ["kernel", "initrd", "slot_a", "slot_b", "root_device", "slot_b_erase"] {
+        for path in [
+            "kernel",
+            "initrd",
+            "slot_a",
+            "slot_b",
+            "root_device",
+            "slot_b_erase",
+            "esp_type_any",
+            "take_fallback",
+        ] {
             boot.remove(path);
         }
     }
@@ -78,6 +90,7 @@ fn is_passwords(step: &Step) -> bool {
 #[derive(Default)]
 struct Finished {
     autologin: Option<String>,
+    guest: bool,
     users: Vec<String>,
     passwords: bool,
 }
@@ -91,6 +104,7 @@ fn finished_of(completed: &[String]) -> Finished {
             ["chpasswd", ..] => done.passwords = true,
             [program, "autologin", user, ..] if *program == SETUP_PROGRAM => done.autologin = Some(user.to_string()),
             [program, "user", name, ..] if *program == SETUP_PROGRAM => done.users.push(name.to_string()),
+            [program, "guest", "on"] if *program == SETUP_PROGRAM => done.guest = true,
             _ => {}
         }
     }
@@ -376,6 +390,7 @@ fn boot_only(request: &SetupRequest) -> bool {
         && !request.root_password
         && request.users.is_empty()
         && request.autologin.is_none()
+        && !request.guest
 }
 
 /// The refusal of a boot request while the configuration request is unfinished,
@@ -415,6 +430,11 @@ fn residue(r: &str, s: &Saved, earlier: Option<&SetupRequest>, new: &SetupReques
     if let (Some(user), None) = (&done.autologin, &new.autologin) {
         items.push(format!(
             "it turned on autologin for '{user}'; to turn it off:\n    recchroot {root} -- sed -i '/^[[:space:]]*autologin/d' /etc/reclogin.conf"
+        ));
+    }
+    if done.guest && !new.guest {
+        items.push(format!(
+            "it turned on the guest session; to turn it off:\n    recchroot {root} -- {SETUP_PROGRAM} guest off"
         ));
     }
     for name in &done.users {

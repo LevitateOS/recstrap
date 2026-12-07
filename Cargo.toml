@@ -16,6 +16,7 @@ clap = { version = "4.4", features = ["derive"] }
 recinit = { path = "../recinit", default-features = false }
 distro-profile = { path = "../../distro/profile" }
 recpart = { path = "../recpart" }
+recboot = { path = "../recboot" }
 target-root = { path = "target-root" }
 libc = "0.2"
 nix = { version = "0.29", features = ["mount", "signal", "user"] }

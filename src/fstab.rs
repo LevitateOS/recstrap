@@ -97,6 +97,7 @@ fn entries_for(root: &Path, id_type: IdType) -> Result<Vec<Entry>> {
         } else {
             0
         };
+        let options = persistent_options(&mount.options, &mount.fstype, &file);
         entries.push(Entry {
             origin: mount.source.clone(),
             spec: match mount.device() {
@@ -105,7 +106,7 @@ fn entries_for(root: &Path, id_type: IdType) -> Result<Vec<Entry>> {
             },
             file,
             fstype: mount.fstype.clone(),
-            options: persistent_options(&mount.options),
+            options,
             pass,
         });
     }
@@ -452,12 +453,23 @@ fn identifier(device: &str, id_type: IdType) -> Result<String> {
 /// Options the kernel adds at mount time, which must not be pinned in fstab:
 /// `rw` is the default, `seclabel` is SELinux runtime state, and btrfs
 /// `subvolid` changes when a subvolume is recreated (`subvol=` names it).
-fn persistent_options(options: &str) -> String {
-    let kept: Vec<&str> = options
+///
+/// The ESP (a vfat at `/boot`, `/efi` or `/boot/efi`) is private: its
+/// `fmask=`/`dmask=` from the live mount are replaced with `umask=0077`, so
+/// local users cannot read kernels, initramfs images or `loader/random-seed`.
+fn persistent_options(options: &str, fstype: &str, file: &str) -> String {
+    let esp = fstype == "vfat" && matches!(file, "/boot" | "/efi" | "/boot/efi");
+    let mut kept: Vec<&str> = options
         .split(',')
         .map(str::trim)
         .filter(|o| !o.is_empty() && *o != "rw" && *o != "seclabel" && !o.starts_with("subvolid="))
+        .filter(|o| {
+            !esp || !(o.starts_with("fmask=") || o.starts_with("dmask=") || o.starts_with("umask="))
+        })
         .collect();
+    if esp {
+        kept.push("umask=0077");
+    }
     if kept.is_empty() {
         "defaults".to_string()
     } else {

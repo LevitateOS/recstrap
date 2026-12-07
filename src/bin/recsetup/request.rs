@@ -32,6 +32,11 @@ pub struct SetupRequest {
     /// asking at every boot. Unset (the default): the login screen asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autologin: Option<String>,
+    /// On a desktop system: the login screen offers a guest session without a
+    /// password (`guest = on` in `/etc/reclogin.conf`). Unset (the default):
+    /// no Guest entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootRequest>,
     /// Give the system its machine id.
@@ -115,6 +120,15 @@ pub struct BootRequest {
     /// (`--slot-b-erase`, passed through to `recab init`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_b_erase: Option<String>,
+    /// Accept a vfat `/boot` whose partition type is not an EFI system
+    /// partition's, for firmware that boots a plain FAT partition
+    /// (`--esp-type-any`, passed through to `recab init`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub esp_type_any: bool,
+    /// Move another system's `EFI/BOOT/BOOTX64.EFI` aside and put this system's
+    /// loader there (`--take-fallback`, passed through to `recab init`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub take_fallback: bool,
 }
 
 /// The request flags shared by `plan` and `apply`. They override or add to
@@ -145,6 +159,9 @@ pub struct RequestFlags {
     /// On a desktop system, log this user in at every boot without asking (off by default)
     #[arg(long, value_name = "NAME")]
     pub autologin: Option<String>,
+    /// On a desktop system, offer a guest session without a password on the login screen (off by default)
+    #[arg(long)]
+    pub guest: bool,
     /// Install systemd-boot and write the boot entries for this layout
     #[arg(long, value_enum)]
     pub boot: Option<BootMode>,
@@ -173,6 +190,14 @@ pub struct RequestFlags {
     /// PARTUUID, as the refusal prints it (passed to recab init)
     #[arg(long, value_name = "PARTUUID")]
     pub slot_b_erase: Option<String>,
+    /// Accept a vfat /boot whose partition type is not an EFI system partition's, for
+    /// firmware that boots a plain FAT partition (passed to recab init)
+    #[arg(long)]
+    pub esp_type_any: bool,
+    /// Move another system's EFI/BOOT/BOOTX64.EFI aside (it is kept, renamed) and put
+    /// this system's loader there (passed to recab init)
+    #[arg(long)]
+    pub take_fallback: bool,
     /// Forget the steps an earlier, unfinished request finished and run every step of this one
     #[arg(long)]
     pub restart: bool,
@@ -222,6 +247,7 @@ impl RequestFlags {
         set(&mut request.hostname, self.hostname);
         set(&mut request.autologin, self.autologin);
         request.root_password |= self.root_password;
+        request.guest |= self.guest;
         request.machine_id |= self.machine_id;
         for name in self.users {
             request.users.push(UserRequest { name, groups: Vec::new(), shell: None, admin: true, password: true });
@@ -249,6 +275,8 @@ impl RequestFlags {
                         initrd: None,
                         options: None,
                         slot_b_erase: None,
+                        esp_type_any: false,
+                        take_fallback: false,
                     })
                 }
             }
@@ -260,7 +288,9 @@ impl RequestFlags {
             || self.initrd.is_some()
             || self.no_initrd
             || self.options.is_some()
-            || self.slot_b_erase.is_some();
+            || self.slot_b_erase.is_some()
+            || self.esp_type_any
+            || self.take_fallback;
         match &mut request.boot {
             Some(boot) => {
                 let set_path = |slot: &mut Option<PathBuf>, value: Option<PathBuf>| {
@@ -282,6 +312,8 @@ impl RequestFlags {
                 if let Some(uuid) = self.slot_b_erase {
                     boot.slot_b_erase = Some(uuid.trim().to_ascii_lowercase());
                 }
+                boot.esp_type_any |= self.esp_type_any;
+                boot.take_fallback |= self.take_fallback;
             }
             None if boot_flags => {
                 return Err(Error::new(Code::InvalidRequest, "boot options were given without a boot layout")
