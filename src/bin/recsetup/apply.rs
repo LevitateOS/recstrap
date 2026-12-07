@@ -67,7 +67,7 @@ pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
     let mut progress=if opts.dry_run {None}else {
         if !is_root() {let e=Error::not_root();return(result(&plan,opts,warnings,plan_records(&plan,Status::NotRun),Some(&e)),Some(e));}
         match crate::progress::Progress::open(&plan) {
-            Ok(p)=>Some(p),Err(e)=>return(result(&plan,opts,warnings,plan_records(&plan,Status::NotRun),Some(&e)),Some(e)),
+            Ok((p, more))=>{warnings.extend(more);Some(p)},Err(e)=>return(result(&plan,opts,warnings,plan_records(&plan,Status::NotRun),Some(&e)),Some(e)),
         }
     };
     let needs_passwords=plan.steps.iter().any(|step|!progress.as_ref().is_some_and(|p|p.done(step)) && matches!(&step.action,Action::Chroot{passwords:true,..}));
@@ -91,6 +91,10 @@ pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
         if let Err(e) = preflight_dry(&plan, opts) {
             warnings.push(e.to_string());
         }
+        match crate::progress::Progress::preview(&plan) {
+            Ok(more) => warnings.extend(more),
+            Err(e) => warnings.push(e.to_string()),
+        }
         None
     } else {
         match preflight() {
@@ -105,10 +109,25 @@ pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
 
     let mut records = Vec::with_capacity(plan.steps.len());
     let mut failure = None;
+    let mut slot_b_checked = false;
     for step in &plan.steps {
         if failure.is_some() {
             records.push(record(step, Status::NotRun, None));
             continue;
+        }
+        // Root B is checked again right before the boot step writes anything: the
+        // disk may have changed since the plan.
+        if step.section == crate::plan::Section::Boot && !slot_b_checked {
+            slot_b_checked = true;
+            if let Some(boot) = plan.request.boot.as_ref().filter(|b| b.mode == recpart::types::InstallMode::Ab) {
+                if let (Some(a), Some(b)) = (&boot.slot_a, &boot.slot_b) {
+                    if let Err(e) = crate::plan::check_slot_b(a, b, boot.slot_b_erase.as_deref()) {
+                        records.push(record(step, Status::Failed, None));
+                        failure = Some(e);
+                        continue;
+                    }
+                }
+            }
         }
         if progress.as_ref().is_some_and(|p|p.done(step)) {
             records.push(record(step,Status::Done,Some((0,"Completed by this installation's earlier attempt".into(),String::new()))));

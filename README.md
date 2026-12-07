@@ -191,17 +191,50 @@ recab. recstrap continues to validate and extract the selected image.
 
 For A/B installation, recsetup finishes all requested personalization before
 the boot step. It seeds machine identity and keys for enabled SSH services, then
-puts the live medium's recab into root A with its `recab-started` service
-(`recab install-unit`), and runs `recab init`, which copies root A to root B,
-writes both boot entries and makes A the boot default. recab is on the live
-medium only: a mutable install never gets it, and its one boot entry is written
-by the live medium's `recab init --mode mutable`. Choose services and save
+writes recab's `recab-started` service, enabled, into root A (`recab
+install-unit`), and runs `recab init`, which copies root A to root B, writes
+both boot entries and makes A the boot default. recab itself is in the base of
+every system, A/B and mutable, so updates replace it; only an A/B install gets
+`recab-started`, and on a mutable system every A/B command refuses. A mutable
+install's one boot entry is written by `recab init --mode mutable`. Choose services and save
 network configuration before this final boot step.
+
+Root B is checked before anything is written to it (`recpart::slot`): it must be
+on root A's disk, have the GPT Linux filesystem type and root A's exact size.
+`plan` refuses any other partition (E035) with what it holds, the partitions on
+root A's disk that pass, and the override `--slot-b-erase <PARTUUID>`, which
+must be that partition's exact PARTUUID and is passed on to `recab init`. The
+plan's `boot_check` shows the roots (device, PARTUUID, disk, size, partition
+type, filesystem, label) and the verdict. `apply` runs the check again right
+before the boot step. `recab init` adds the content check and stays the
+authority.
 
 Apply records its request, target filesystem identity and completed commands in
 `/var/lib/recsetup/apply.json`, under a separate apply lock. Passwords are never
-stored. Retry the same unfinished request: completed steps are skipped and
-completed password steps need no repeated stdin. An unfinished request cannot be
-replaced with different settings. Completed pre-boot requests may be followed by
-another configuration request. The boot command always runs again on retry; a
-system that `recab init` already set up cannot be personalized afresh.
+stored, so the passwords step always runs and every run of a request that sets
+passwords needs `--passwords-stdin`. A new request is weighed against the saved
+one by these rules, in order:
+
+1. Saved for another filesystem, or in another format version: refused (remove
+   the file if you re-created the filesystems).
+2. The same request (boot device paths aside): resumed, finished steps are
+   skipped. This holds after `recab init` too, so a failed copy or boot-entry
+   write is retried with the same command; the boot command always runs again.
+3. A different request, or `--restart`, once `recab init` ran: refused. Root B
+   is a copy of root A; make the change on the booted system.
+4. Nothing saved, or the saved request finished: started.
+5. A boot request while a configuration request is unfinished: refused, with
+   the steps that did not run. `--boot-unfinished` installs the boot loader
+   anyway; finish the configuration on the booted system.
+6. A different request that leaves behind what the unfinished one did
+   (autologin it no longer asks for, a root password it no longer sets, a user
+   it drops or changes): refused, each item with the command that undoes it.
+   `--keep-earlier` keeps them as warnings. `--restart` undoes nothing, so it
+   is refused too. A boot-only request (no configuration in it) is not compared.
+7. Otherwise the new request replaces the unfinished one with a warning; steps
+   it repeats unchanged are skipped, changed ones run. `--restart` runs every
+   step instead.
+
+`recsetup plan` shows the same decision before anything runs: a refusal is the
+plan's `progress` field (code, message, remediation), not a failed plan, so a
+front end still reads the steps.

@@ -153,7 +153,14 @@ fn run(command: Commands, json: bool) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Plan { root, request } => {
-            let plan = make_plan(&root, request)?;
+            let mut plan = make_plan(&root, request)?;
+            // What apply would decide about an earlier, unfinished request: a
+            // refusal shows now, before anything runs.
+            // It is reported, not raised: the steps stay readable.
+            match progress::Progress::preview(&plan) {
+                Ok(more) => plan.warnings.extend(more),
+                Err(err) => plan.progress = Some(ErrorPayload::of(&err)),
+            }
             if json {
                 println!("{}", to_json(&plan));
             } else {
@@ -162,6 +169,12 @@ fn run(command: Commands, json: bool) -> Result<ExitCode> {
                 print_steps(plan.steps.iter().map(|s| (s, None)));
                 print_notes(&plan.notes);
                 print_warnings(&plan.warnings);
+                if let Some(refused) = &plan.progress {
+                    println!("\napply would refuse this request ({}):\n  {}", refused.code, refused.message.replace('\n', "\n  "));
+                    if let Some(fix) = &refused.remediation {
+                        println!("  {fix}");
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -44,6 +44,22 @@ pub struct SetupRequest {
     /// instead of the network. Not part of the request file or of the saved progress.
     #[serde(skip)]
     pub parts_from: Option<PathBuf>,
+    /// How apply treats an earlier, unfinished request (`--restart`, `--keep-earlier`,
+    /// `--boot-unfinished`). Not part of the request file or of the saved progress.
+    #[serde(skip)]
+    pub overrides: Overrides,
+}
+
+/// The overrides of the rules for an earlier, unfinished request (`progress.rs`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Overrides {
+    /// Forget the steps the earlier request finished and run every step of this one.
+    pub restart: bool,
+    /// Keep what the earlier request did that this one does not undo (autologin, a root
+    /// password, a user); it is reported as a warning instead of refused.
+    pub keep_earlier: bool,
+    /// Install the boot loader although the configuration request did not finish.
+    pub boot_unfinished: bool,
 }
 
 fn yes() -> bool {
@@ -95,6 +111,10 @@ pub struct BootRequest {
     /// Extra kernel options for the entries (consoles, for example).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<String>,
+    /// A/B: root B's PARTUUID, given to erase a partition the root B check refuses
+    /// (`--slot-b-erase`, passed through to `recab init`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_b_erase: Option<String>,
 }
 
 /// The request flags shared by `plan` and `apply`. They override or add to
@@ -149,6 +169,21 @@ pub struct RequestFlags {
     /// Extra kernel options for the boot entries
     #[arg(long)]
     pub options: Option<String>,
+    /// Erase root B although it is not the empty root B of this install: its exact
+    /// PARTUUID, as the refusal prints it (passed to recab init)
+    #[arg(long, value_name = "PARTUUID")]
+    pub slot_b_erase: Option<String>,
+    /// Forget the steps an earlier, unfinished request finished and run every step of this one
+    #[arg(long)]
+    pub restart: bool,
+    /// Keep what an earlier, unfinished request did that this one does not undo (autologin,
+    /// a root password, a user), as warnings instead of a refusal
+    #[arg(long)]
+    pub keep_earlier: bool,
+    /// Install the boot loader although the configuration request did not finish
+    /// (configure the booted system afterwards)
+    #[arg(long)]
+    pub boot_unfinished: bool,
     /// Give the system its machine id
     #[arg(long)]
     pub machine_id: bool,
@@ -195,6 +230,11 @@ impl RequestFlags {
         if self.parts_from.is_some() {
             request.parts_from = self.parts_from;
         }
+        request.overrides = Overrides {
+            restart: self.restart,
+            keep_earlier: self.keep_earlier,
+            boot_unfinished: self.boot_unfinished,
+        };
 
         if let Some(mode) = self.boot {
             match &mut request.boot {
@@ -208,6 +248,7 @@ impl RequestFlags {
                         kernel: None,
                         initrd: None,
                         options: None,
+                        slot_b_erase: None,
                     })
                 }
             }
@@ -218,7 +259,8 @@ impl RequestFlags {
             || self.kernel.is_some()
             || self.initrd.is_some()
             || self.no_initrd
-            || self.options.is_some();
+            || self.options.is_some()
+            || self.slot_b_erase.is_some();
         match &mut request.boot {
             Some(boot) => {
                 let set_path = |slot: &mut Option<PathBuf>, value: Option<PathBuf>| {
@@ -236,6 +278,9 @@ impl RequestFlags {
                 }
                 if self.options.is_some() {
                     boot.options = self.options;
+                }
+                if let Some(uuid) = self.slot_b_erase {
+                    boot.slot_b_erase = Some(uuid.trim().to_ascii_lowercase());
                 }
             }
             None if boot_flags => {

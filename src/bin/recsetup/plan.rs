@@ -5,21 +5,20 @@
 use crate::request::{check_hostname, check_username, invalid, SetupRequest};
 use crate::target::{self, Root, Target};
 use install_tools::error::{Code, Error, Result};
+use install_tools::output::ErrorPayload;
 use target_root::mount_table;
 use recinit::live::{
     INITRAMFS_INSTALLED_ISO_PATH, INITRAMFS_LIVE_ISO_PATH, KERNEL_ISO_PATH, LIVE_MEDIA_DIR,
 };
+use recpart::slot::{self, PartitionFacts, SlotCheck};
 use recpart::types::InstallMode;
 use distro_profile::DESKTOP_SESSION_GROUPS;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-pub const PLAN_SCHEMA_VERSION: u32 = 1;
+pub const PLAN_SCHEMA_VERSION: u32 = 2;
 pub const SETUP_PROGRAM: &str = "/usr/libexec/recipe-system-setup";
-/// Where the live medium carries recab; the A/B boot step installs it at the
-/// same path in the target.
-const LIVE_RECAB: &str = "/usr/bin/recab";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,8 +78,66 @@ pub struct Plan {
     pub notes: Vec<String>,
     /// The accounts whose passwords apply reads from stdin, in order.
     pub password_users: Vec<String>,
+    /// A boot request: what the roots are, and the root B check (A/B).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_check: Option<BootCheck>,
+    /// What `apply` would refuse about this request against an earlier, unfinished
+    /// one kept in the target (an unfinished configuration under a boot request,
+    /// what the earlier one left): the refusal, with its fix. `plan` reports it
+    /// instead of failing, so a front end can still read the steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ErrorPayload>,
     #[serde(skip)]
     pub root: Root,
+}
+
+/// The boot step's devices as blkid and sysfs see them, and, on A/B, the structural
+/// root B check (`recpart::slot`). `recab init` runs the full check again (content
+/// included) and stays the authority.
+#[derive(Debug, Clone, Serialize)]
+pub struct BootCheck {
+    /// Root A then root B (A/B), or the one root (mutable).
+    pub roots: Vec<PartitionFacts>,
+    /// Why root B is not root B of this install; empty when it passes.
+    pub problems: Vec<String>,
+    /// The partitions on root A's disk that pass the check.
+    pub candidates: Vec<PartitionFacts>,
+    pub passed: bool,
+    /// `--slot-b-erase` names root B's PARTUUID: a refused root B is erased anyway.
+    pub erase: bool,
+}
+
+/// The root B check, as the plan and apply (right before the boot step) run it:
+/// refused unless it passes or `erase` is root B's exact PARTUUID.
+pub fn check_slot_b(a: &Path, b: &Path, erase: Option<&str>) -> Result<SlotCheck> {
+    let check = slot::slot_b_structure(a, b);
+    if let Some(erase) = erase {
+        return match &check.slot_b.partuuid {
+            Some(uuid) if uuid.eq_ignore_ascii_case(erase.trim()) => Ok(check),
+            Some(uuid) => Err(Error::new(
+                Code::BootDeviceMismatch,
+                format!(
+                    "{} '{erase}' is not the PARTUUID of --slot-b '{}' (its PARTUUID is {uuid})",
+                    slot::ERASE_FLAG,
+                    b.display()
+                ),
+            )
+            .fix(format!(
+                "copy the PARTUUID from the root B refusal, or leave {} out to have root B checked",
+                slot::ERASE_FLAG
+            ))),
+            None => Err(Error::new(
+                Code::BootDeviceMismatch,
+                format!("the PARTUUID of --slot-b '{}' cannot be read, so {} cannot be checked against it", b.display(), slot::ERASE_FLAG),
+            )
+            .fix("pass a partition of a GPT disk as --slot-b, and run as root")),
+        };
+    }
+    if check.passed {
+        return Ok(check);
+    }
+    Err(Error::new(Code::BootDeviceMismatch, format!("refused: {}", slot::refusal_text(&check, &check.problems)))
+        .fix("pass the empty root B partition recpart made (listed above) as --slot-b"))
 }
 
 /// Quote one word for a POSIX shell, leaving plain words bare.
@@ -513,6 +570,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
     }
     // The boot step comes last: for A/B, root B is copied from root A only
     // after machine identity and services are seeded.
+    let mut boot_check = None;
     if let Some(boot) = &request.boot {
         let live = |path: &str| PathBuf::from(format!("{LIVE_MEDIA_DIR}/{path}"));
         let kernel = boot.kernel.clone().unwrap_or_else(|| live(KERNEL_ISO_PATH));
@@ -621,27 +679,41 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                     )
                     .fix("pass the other slot's partition as --slot-b (recpart apply reports both)"));
                 }
+                let check = check_slot_b(a, b_dev, boot.slot_b_erase.as_deref())?;
+                if boot.slot_b_erase.is_some() {
+                    let mut why = check.problems.clone();
+                    if why.is_empty() {
+                        why.push("it passes the root B check".to_string());
+                    }
+                    warnings.push(format!(
+                        "{} given: recab init erases '{}' ({}) and makes it root B; {}",
+                        slot::ERASE_FLAG,
+                        b_dev.display(),
+                        slot::content_words(&check.slot_b),
+                        why.join("; ")
+                    ));
+                }
+                boot_check = Some(BootCheck {
+                    roots: vec![check.slot_a, check.slot_b],
+                    problems: check.problems,
+                    candidates: check.candidates,
+                    passed: check.passed,
+                    erase: boot.slot_b_erase.is_some(),
+                });
                 argv.extend(["--slot-a".into(), a.display().to_string()]);
                 argv.extend(["--slot-b".into(), b_dev.display().to_string()]);
-                // recab is on the live medium, never in the system image: only an
-                // A/B system gets it, here, before root A is copied to root B.
-                b.push(
-                    Section::Boot,
-                    "Put the live medium's recab into the A/B system",
-                    Action::Host {
-                        argv: ["install", "-D", "-m", "0755", LIVE_RECAB]
-                            .iter()
-                            .map(|s| s.to_string())
-                            .chain([format!("{r}{LIVE_RECAB}")])
-                            .collect(),
-                    },
-                );
-                // What else only an A/B system gets (the recab desktop app, on
-                // the release medium), from the live medium's A/B-only tree.
+                if let Some(uuid) = &boot.slot_b_erase {
+                    argv.extend([slot::ERASE_FLAG.into(), uuid.trim().to_ascii_lowercase()]);
+                }
+                // recab is in the base of every system, so root A already has
+                // it. What only an A/B system gets: the recab app's launcher and icon (on
+                // the release medium), from the live medium's A/B-only tree, and
+                // the recab-started service below, before root A is copied to
+                // root B.
                 if Path::new(install_tools::AB_ONLY_TREE).is_dir() {
                     b.push(
                         Section::Boot,
-                        "Copy what only an A/B system gets from the live medium (the recab app)",
+                        "Copy what only an A/B system gets from the live medium (the recab app's launcher and icon)",
                         Action::Host {
                             argv: vec![
                                 "cp".into(),
@@ -676,15 +748,28 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                         "pass --root-device",
                     ));
                 };
+                if boot.slot_b_erase.is_some() {
+                    return Err(invalid(
+                        "--slot-b-erase is for the A/B layout",
+                        "leave --slot-b-erase out for --boot mutable",
+                    ));
+                }
                 RootMount::of(root.path())?.require("--root-device", device)?;
                 partuuid(device)?;
+                boot_check = Some(BootCheck {
+                    roots: vec![slot::partition_facts(device)],
+                    problems: Vec::new(),
+                    candidates: Vec::new(),
+                    passed: true,
+                    erase: false,
+                });
                 argv.extend(["--root-device".into(), device.display().to_string()]);
-                // What only a mutable system gets (the Updater app, on the
+                // What only a mutable system gets (the Updater app's launcher and icon, on the
                 // release medium), from the live medium's mutable-only tree.
                 if Path::new(install_tools::MUTABLE_ONLY_TREE).is_dir() {
                     b.push(
                         Section::Boot,
-                        "Copy what only a mutable system gets from the live medium (the Updater app)",
+                        "Copy what only a mutable system gets from the live medium (the Updater app's launcher and icon)",
                         Action::Host {
                             argv: vec![
                                 "cp".into(),
@@ -720,6 +805,8 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         warnings,
         notes,
         password_users,
+        boot_check,
+        progress: None,
         root,
     })
 }
