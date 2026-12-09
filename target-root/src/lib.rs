@@ -275,9 +275,65 @@ pub fn device_with_tag(tag: &str, value: &str) -> io::Result<Option<PathBuf>> {
 }
 
 /// A partition's PARTUUID, lower-case (the spelling every install tool
-/// writes and compares); `None` when it has none (not a GPT partition).
+/// writes and compares); `None` when it has none (not a GPT partition). A
+/// device-mapper device (an open LUKS container) has none itself: its backing
+/// partition's is read instead, so every existing caller keeps working when
+/// the mount source is a mapping.
 pub fn partuuid(device: &Path) -> io::Result<Option<String>> {
-    Ok(blkid_tag(device, "PARTUUID")?.map(|value| value.to_ascii_lowercase()))
+    let backing = backing_partition(device)?;
+    Ok(blkid_tag(&backing, "PARTUUID")?.map(|value| value.to_ascii_lowercase()))
+}
+
+/// The partition behind `device`: for a device-mapper device (an open LUKS2
+/// container, whose `dm/uuid` starts with `CRYPT-`), the one device in its
+/// `slaves/`; anything else is its own backing partition.
+pub fn backing_partition(device: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(device).map_err(|err| at(device, err))?;
+    let name = match canonical.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => return Ok(canonical),
+    };
+    let uuid = Path::new("/sys/class/block").join(&name).join("dm/uuid");
+    let uuid = match read_optional(&uuid)? {
+        Some(uuid) => uuid,
+        None => return Ok(canonical),
+    };
+    if !uuid.trim_start().starts_with("CRYPT-") {
+        return Ok(canonical);
+    }
+    let mut slaves = dir_names(&Path::new("/sys/class/block").join(&name).join("slaves"))?;
+    slaves.sort();
+    match slaves.as_slice() {
+        [one] => Ok(Path::new("/dev").join(one)),
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "'{}' is a device-mapper device with {} slaves, not one LUKS container on one partition",
+                device.display(),
+                slaves.len()
+            ),
+        )),
+    }
+}
+
+/// The filesystem device of `partition`: the device-mapper device in its
+/// `holders/` when one is open on it (an unlocked LUKS container), else the
+/// partition itself. Used where a partition's `rdev` is compared with a
+/// mount's device number.
+pub fn filesystem_device(partition: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(partition).map_err(|err| at(partition, err))?;
+    let name = match canonical.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => return Ok(canonical),
+    };
+    let mut holders = dir_names(&Path::new("/sys/class/block").join(&name).join("holders"))?
+        .into_iter()
+        .collect::<Vec<_>>();
+    holders.sort();
+    match holders.as_slice() {
+        [one] => Ok(Path::new("/dev").join(one)),
+        _ => Ok(canonical),
+    }
 }
 
 /// A block device's size in bytes: the kernel's sector count in sysfs (always

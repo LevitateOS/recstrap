@@ -142,6 +142,35 @@ pub fn check_slot_b(a: &Path, b: &Path, erase: Option<&str>) -> Result<SlotCheck
         .fix("pass the empty root B partition recpart made (listed above) as --slot-b"))
 }
 
+/// The console keymap the configuration step wrote into the target, if any:
+/// systemd's `KEYMAP=` in `etc/vconsole.conf`, OpenRC's `keymap="..."` in
+/// `etc/conf.d/loadkeys`.
+fn target_keymap(root: &Root, init: distro_profile::InitSystem) -> Option<String> {
+    use distro_profile::InitSystem;
+    let (file, key) = match init {
+        InitSystem::Systemd => ("etc/vconsole.conf", "KEYMAP"),
+        _ => ("etc/conf.d/loadkeys", "keymap"),
+    };
+    let text = root.read(file).ok()??;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(value) = line.strip_prefix(key) else {
+            continue;
+        };
+        let value = value.trim_start_matches([' ', '\t', '=']).trim();
+        let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+        let value = value.trim();
+        if !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
 /// Quote one word for a POSIX shell, leaving plain words bare.
 pub fn shell_quote(word: &str) -> String {
     if !word.is_empty()
@@ -752,6 +781,11 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                 if let Some(uuid) = &boot.slot_b_erase {
                     argv.extend([slot::ERASE_FLAG.into(), uuid.trim().to_ascii_lowercase()]);
                 }
+                // An encrypted A/B install: recab init needs the disk key
+                // recpart made, written into root A before it is copied.
+                if let Some(key) = &boot.disk_key {
+                    argv.extend(["--disk-key".into(), key.display().to_string()]);
+                }
                 // recab is in the base of every system, so root A already has
                 // it. What only an A/B system gets: the recab app's launcher and icon (on
                 // the release medium), from the live medium's A/B-only tree, and
@@ -843,8 +877,23 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         if let Some(initrd) = &initrd {
             argv.extend(["--initrd".into(), initrd.display().to_string()]);
         }
-        if !options.trim().is_empty() {
-            argv.extend(["--options".into(), options.trim().to_string()]);
+        // The install's console keymap rides to the boot entries, so the
+        // installed initramfs loads it for the passphrase prompt: the
+        // request's, else the one the configuration step wrote into the
+        // target.
+        let mut extra = options.trim().to_string();
+        if let Some(keymap) = request
+            .keymap
+            .clone()
+            .or_else(|| target_keymap(&root, target.profile.init))
+        {
+            if !extra.is_empty() {
+                extra.push(' ');
+            }
+            extra.push_str(&format!("recinit.keymap={keymap}"));
+        }
+        if !extra.trim().is_empty() {
+            argv.extend(["--options".into(), extra.trim().to_string()]);
         }
         let what = match boot.mode {
             InstallMode::Ab => "Copy root A to root B, write both boot entries and make root A the boot default",
@@ -912,6 +961,9 @@ struct RootMount {
     /// The device its mount source names, when the device number is an
     /// anonymous one (major 0, as btrfs reports) rather than the partition's.
     source_dev: Option<(u32, u32)>,
+    /// The device of the mount source's backing partition (an open LUKS
+    /// mapping's source is the mapping, while the flags name partitions).
+    source_backing: Option<(u32, u32)>,
     source: String,
 }
 
@@ -938,16 +990,23 @@ impl RootMount {
             },
             false => None,
         };
+        // An encrypted root is mounted from its mapping; the flags name the
+        // partition behind it.
+        let source_backing = target_root::backing_partition(Path::new(&mount.source))
+            .ok()
+            .and_then(|backing| target_root::block_rdev(&backing).ok())
+            .map(|rdev| (libc::major(rdev), libc::minor(rdev)));
         Ok(Self {
             root: root.to_path_buf(),
             dev: mount.dev,
             source_dev,
+            source_backing,
             source: mount.source.clone(),
         })
     }
 
     fn holds(&self, dev: (u32, u32)) -> bool {
-        self.dev == dev || self.source_dev == Some(dev)
+        self.dev == dev || self.source_dev == Some(dev) || self.source_backing == Some(dev)
     }
 
     /// Refuse a `flag` device that is not the partition mounted at the root.

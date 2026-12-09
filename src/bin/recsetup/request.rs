@@ -129,6 +129,10 @@ pub struct BootRequest {
     /// loader there (`--take-fallback`, passed through to `recab init`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub take_fallback: bool,
+    /// A/B on an encrypted install: the disk key recpart made
+    /// (`/run/recpart/disk.key`, passed through to `recab init --disk-key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_key: Option<PathBuf>,
 }
 
 /// The request flags shared by `plan` and `apply`. They override or add to
@@ -198,6 +202,10 @@ pub struct RequestFlags {
     /// this system's loader there (passed to recab init)
     #[arg(long)]
     pub take_fallback: bool,
+    /// A/B on an encrypted install: the disk key recpart made
+    /// (passed to recab init as --disk-key)
+    #[arg(long, value_name = "FILE")]
+    pub disk_key: Option<PathBuf>,
     /// Forget the steps an earlier, unfinished request finished and run every step of this one
     #[arg(long)]
     pub restart: bool,
@@ -277,6 +285,7 @@ impl RequestFlags {
                         slot_b_erase: None,
                         esp_type_any: false,
                         take_fallback: false,
+                        disk_key: None,
                     })
                 }
             }
@@ -290,7 +299,8 @@ impl RequestFlags {
             || self.options.is_some()
             || self.slot_b_erase.is_some()
             || self.esp_type_any
-            || self.take_fallback;
+            || self.take_fallback
+            || self.disk_key.is_some();
         match &mut request.boot {
             Some(boot) => {
                 let set_path = |slot: &mut Option<PathBuf>, value: Option<PathBuf>| {
@@ -312,6 +322,7 @@ impl RequestFlags {
                 if let Some(uuid) = self.slot_b_erase {
                     boot.slot_b_erase = Some(uuid.trim().to_ascii_lowercase());
                 }
+                set_path(&mut boot.disk_key, self.disk_key);
                 boot.esp_type_any |= self.esp_type_any;
                 boot.take_fallback |= self.take_fallback;
             }

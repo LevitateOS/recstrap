@@ -440,14 +440,35 @@ fn escape(field: &str) -> String {
 }
 
 fn identifier(device: &str, id_type: IdType) -> Result<String> {
+    // An open LUKS container is named by its mapping, not the partition: the
+    // node exists as soon as the mapping is open, with or without udev, and
+    // it is what the initramfs mounts. The mapping's own PARTUUID names
+    // nothing; its backing partition's does.
+    let path = Path::new(device);
+    let backing = target_root::backing_partition(path)
+        .map_err(|e| Error::identifier_unavailable(device, "PARTUUID").fix(e.to_string()))?;
+    let canonical = target_root::canonical(path)
+        .map_err(|e| Error::identifier_unavailable(device, "PARTUUID").fix(e.to_string()))?
+        .unwrap_or_else(|| path.to_path_buf());
+    if backing != canonical {
+        let uuid = target_root::partuuid(&backing)
+            .map_err(|e| Error::identifier_unavailable(device, "PARTUUID").fix(e.to_string()))?
+            .ok_or_else(|| Error::identifier_unavailable(device, "PARTUUID"))?;
+        return Ok(format!("/dev/mapper/{}", mapper_name(&uuid)));
+    }
     let tag = id_type.tag();
     let value = match id_type {
-        IdType::Partuuid => target_root::partuuid(Path::new(device)),
-        _ => target_root::blkid_tag(Path::new(device), tag),
+        IdType::Partuuid => target_root::partuuid(path),
+        _ => target_root::blkid_tag(path, tag),
     }
     .map_err(|e| Error::identifier_unavailable(device, tag).fix(e.to_string()))?
     .ok_or_else(|| Error::identifier_unavailable(device, tag))?;
     Ok(format!("{tag}={value}"))
+}
+
+/// The LUKS mapping name of the partition with PARTUUID `uuid`.
+fn mapper_name(uuid: &str) -> String {
+    format!("luks-{}", uuid.to_ascii_lowercase())
 }
 
 /// Options the kernel adds at mount time, which must not be pinned in fstab:
