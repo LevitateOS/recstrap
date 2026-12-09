@@ -334,6 +334,84 @@ fn normalize_locale(name: &str) -> String {
     }
 }
 
+/// A compiled locale name offered as a system language: UTF-8 only.
+/// Legacy charsets add no value to a new install.
+fn utf8_locale(name: &str) -> Option<String> {
+    let normalized = normalize_locale(name);
+    let codeset = normalized.split('.').nth(1)?.split('@').next()?;
+    if codeset == "UTF-8" { Some(normalized) } else { None }
+}
+
+/// The glibc locale archive's own magic (`locale/locarchive.h`).
+const LOCALE_ARCHIVE_MAGIC: u32 = 0xde020109;
+
+/// A locale name is short; a longer run to the next NUL means a bad archive.
+const LOCALE_NAME_MAX: usize = 256;
+
+/// Every name in glibc's locale archive (`usr/lib/locale/locale-archive`):
+/// its own name table (the magic above, then the name hash), the read-only
+/// part of what `localedef` consults. recsetup inspects target files and
+/// never runs target programs, so there is no `localedef`. Empty when the
+/// file is missing or not an archive; the compiled directories still count.
+fn archive_locales(root: &Root) -> Vec<String> {
+    let path = match root.resolve("usr/lib/locale/locale-archive") {
+        Ok(path) => path,
+        Err(_) => return Vec::new(),
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Vec::new(),
+    };
+    archive_names(&bytes)
+}
+
+/// The UTF-8 names in locale archive bytes: the name hash table's entries
+/// point at their names by absolute offset.
+fn archive_names(bytes: &[u8]) -> Vec<String> {
+    let word = |at: usize| -> Option<u32> {
+        bytes
+            .get(at..at.checked_add(4)?)?
+            .try_into()
+            .ok()
+            .map(u32::from_le_bytes)
+    };
+    // Header: magic, serial, then the name hash table's offset and size.
+    if word(0) != Some(LOCALE_ARCHIVE_MAGIC) {
+        return Vec::new();
+    }
+    let (table, size) = match (word(8), word(16)) {
+        (Some(table), Some(size)) => (table as usize, size as usize),
+        _ => return Vec::new(),
+    };
+    // Each entry is hash, name offset, locale offset.
+    let mut out = Vec::new();
+    for slot in 0..size {
+        let entry = table.saturating_add(slot.saturating_mul(12));
+        let name_at = match word(entry.saturating_add(4)) {
+            Some(name_at) => name_at as usize,
+            None => break,
+        };
+        if name_at == 0 || name_at >= bytes.len() {
+            continue;
+        }
+        let end = bytes[name_at..]
+            .iter()
+            .take(LOCALE_NAME_MAX)
+            .position(|&b| b == 0);
+        let Some(end) = end else { continue };
+        let Ok(name) = std::str::from_utf8(&bytes[name_at..name_at + end]) else {
+            continue;
+        };
+        if !is_locale_name(name) {
+            continue;
+        }
+        if let Some(name) = utf8_locale(name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 fn is_locale_name(name: &str) -> bool {
     let base = name.split(['.', '@']).next().unwrap_or("");
     !base.is_empty()
@@ -342,8 +420,9 @@ fn is_locale_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-@".contains(c))
 }
 
-/// Every locale the target can use as it is: glibc's compiled locales, or
-/// musl's (musl compiles nothing; its locale files only translate messages).
+/// Every locale the target can use as it is: glibc's compiled locales (its
+/// directories, and every UTF-8 name in its locale archive), or musl's
+/// (musl compiles nothing; its locale files only translate messages).
 pub fn locales(root: &Root, libc: Libc) -> Result<Vec<LocaleChoice>> {
     let mut found = BTreeSet::new();
     match libc {
@@ -358,8 +437,14 @@ pub fn locales(root: &Root, libc: Libc) -> Result<Vec<LocaleChoice>> {
         Libc::Glibc => {
             for name in root.list("usr/lib/locale")? {
                 if root.is_file(&format!("usr/lib/locale/{name}/LC_CTYPE")) {
-                    found.insert(normalize_locale(&name));
+                    if let Some(name) = utf8_locale(&name) {
+                        found.insert(name);
+                    }
                 }
+            }
+            // glibc-all-langpacks ships no directories, only the archive.
+            for name in archive_locales(root) {
+                found.insert(name);
             }
         }
     }
