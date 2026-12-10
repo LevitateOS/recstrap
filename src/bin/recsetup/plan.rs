@@ -289,7 +289,15 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         // desktop set: scratch, producer state, logs and published outputs go
         // to the target disk (/var is mounted under the target by now, on A/B
         // too: the step above writes /var/home into it), and nothing is kept.
-        let scratch = format!("{r}/var/tmp/recipe-install");
+        // Under /var/lib, not /var/tmp: Ginux's helper only enters a state
+        // root whose every level is root-owned without group/other write, and
+        // /var/tmp is 1777. The Ginux image cache and each run's 16 GiB work
+        // layer live here too, so the live / (RAM tmpfs) cannot clamp the work
+        // space and fail the inject; HostScratch deletes the folder afterwards.
+        // Root reaches the helper directly (no guard pin to
+        // /var/lib/recipe/ginux): for root the guard allows any image, and the
+        // helper already applies images as root.
+        let scratch = format!("{r}/var/lib/recipe-install");
         // The release medium carries no package cache: the parts of the default set's downloads
         // are fetched first (`recupdate fetch-parts`, from the network or from
         // `--parts-from`). The live medium's memory cannot hold them, so their download folder
@@ -340,6 +348,18 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                 env: vec![
                     ("RECIPE_SCRATCH_DIR".to_string(), scratch.clone()),
                     ("RECIPE_CACHE_DIR".to_string(), format!("{parts}/cache")),
+                    (
+                        "RECIPE_GINUX_STATE_ROOT".to_string(),
+                        format!("{scratch}/ginx-state"),
+                    ),
+                    (
+                        "RECIPE_GINUX_RUN_ROOT".to_string(),
+                        format!("{scratch}/ginx-run"),
+                    ),
+                    (
+                        "GINUX_INSTANCE_HELPER".to_string(),
+                        "/usr/libexec/ginux/ginux-helper".to_string(),
+                    ),
                 ],
                 scratch,
             },
