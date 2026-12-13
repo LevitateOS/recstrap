@@ -585,7 +585,12 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                 "install the default software set (recipe --system --root <target> install ...) first",
             ));
         }
-        let session = target.profile.desktop.session();
+        let Some(session) = target.profile.desktop.session() else {
+            return Err(unavailable(
+                "this system has no desktop session for automatic login",
+                "leave --autologin out on a headless server system",
+            ));
+        };
         b.setup(
             Section::Autologin,
             format!("Log {user} in to the desktop at every boot without asking"),

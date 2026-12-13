@@ -218,12 +218,13 @@ pub fn detect(root: &Root) -> Result<Target> {
         .iter()
         .flatten()
         .any(|name| name.ends_with(".desktop"));
+    let desktop = has_session || (profile.has_desktop() && !default_set.is_empty());
     Ok(Target {
         root: root.path().display().to_string(),
         os_id,
         os_name,
         profile,
-        desktop: has_session || !default_set.is_empty(),
+        desktop,
         default_set,
         admin,
         has_zoneinfo: root.is_dir(ZONEINFO),
