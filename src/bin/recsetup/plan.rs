@@ -163,7 +163,7 @@ fn target_keymap(root: &Root, init: distro_profile::InitSystem) -> Option<String
         if !value.is_empty()
             && value
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
             return Some(value.to_string());
         }
