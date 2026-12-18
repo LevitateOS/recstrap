@@ -354,53 +354,130 @@ const LOCALE_NAME_MAX: usize = 256;
 /// part of what `localedef` consults. recsetup inspects target files and
 /// never runs target programs, so there is no `localedef`. Empty when the
 /// file is missing or not an archive; the compiled directories still count.
+/// Fast single-timezone check without scanning the entire zoneinfo tree.
+pub fn has_timezone(root: &Root, name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.contains("..") {
+        return false;
+    }
+    let rel = format!("usr/share/zoneinfo/{name}");
+    root.resolve(&rel)
+        .is_ok_and(|p| p.is_file() && is_tzif(&p))
+}
+
+/// Fast single-keymap check with early exit instead of collecting all keymaps.
+pub fn has_keymap(root: &Root, init: InitSystem, wanted: &str) -> bool {
+    if wanted.is_empty() || wanted.contains('/') || wanted.contains('\0') {
+        return false;
+    }
+    for dir in keymap_dirs(init) {
+        if let Ok(base) = root.resolve(dir) {
+            if find_keymap(&base, wanted) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_keymap(dir: &Path, wanted: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            if name != "include" && find_keymap(&entry.path(), wanted) {
+                return true;
+            }
+        } else if name
+            .strip_suffix(".map.gz")
+            .or_else(|| name.strip_suffix(".map"))
+            == Some(wanted)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn archive_locales(root: &Root) -> Vec<String> {
+    use std::os::unix::fs::FileExt;
+
     let path = match root.resolve("usr/lib/locale/locale-archive") {
         Ok(path) => path,
         Err(_) => return Vec::new(),
     };
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return Vec::new(),
+    let Ok(file) = fs::File::open(&path) else {
+        return Vec::new();
     };
-    archive_names(&bytes)
-}
-
-/// The UTF-8 names in locale archive bytes: the name hash table's entries
-/// point at their names by absolute offset.
-fn archive_names(bytes: &[u8]) -> Vec<String> {
-    let word = |at: usize| -> Option<u32> {
-        bytes
-            .get(at..at.checked_add(4)?)?
-            .try_into()
-            .ok()
-            .map(u32::from_le_bytes)
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
     };
-    // Header: magic, serial, then the name hash table's offset and size.
-    if word(0) != Some(LOCALE_ARCHIVE_MAGIC) {
+    let file_len = meta.len();
+    if file_len < 20 {
         return Vec::new();
     }
-    let (table, size) = match (word(8), word(16)) {
-        (Some(table), Some(size)) => (table as usize, size as usize),
-        _ => return Vec::new(),
+    let mut header = [0u8; 20];
+    if file.read_exact_at(&mut header, 0).is_err() {
+        return Vec::new();
+    }
+    let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    if magic != LOCALE_ARCHIVE_MAGIC {
+        return Vec::new();
+    }
+    let table_offset = u32::from_le_bytes(header[8..12].try_into().unwrap()) as u64;
+    let table_size = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    let Some(table_bytes_len) = table_size.checked_mul(12) else {
+        return Vec::new();
     };
-    // Each entry is hash, name offset, locale offset.
-    let mut out = Vec::new();
-    for slot in 0..size {
-        let entry = table.saturating_add(slot.saturating_mul(12));
-        let name_at = match word(entry.saturating_add(4)) {
-            Some(name_at) => name_at as usize,
-            None => break,
-        };
-        if name_at == 0 || name_at >= bytes.len() {
+    if table_bytes_len == 0
+        || table_bytes_len > 64 * 1024 * 1024
+        || table_offset.saturating_add(table_bytes_len as u64) > file_len
+    {
+        return Vec::new();
+    }
+    let mut table = vec![0u8; table_bytes_len];
+    if file.read_exact_at(&mut table, table_offset).is_err() {
+        return Vec::new();
+    }
+    let mut offsets = Vec::new();
+    let mut min_off = u64::MAX;
+    let mut max_off = 0u64;
+    for slot in 0..table_size {
+        let at = slot * 12 + 4;
+        let name_at = u32::from_le_bytes(table[at..at + 4].try_into().unwrap()) as u64;
+        if name_at == 0 || name_at >= file_len {
             continue;
         }
-        let end = bytes[name_at..]
-            .iter()
-            .take(LOCALE_NAME_MAX)
-            .position(|&b| b == 0);
-        let Some(end) = end else { continue };
-        let Ok(name) = std::str::from_utf8(&bytes[name_at..name_at + end]) else {
+        offsets.push(name_at);
+        min_off = min_off.min(name_at);
+        max_off = max_off.max(name_at);
+    }
+    if offsets.is_empty() {
+        return Vec::new();
+    }
+    let end_off = max_off
+        .saturating_add(LOCALE_NAME_MAX as u64)
+        .min(file_len);
+    let span = end_off.saturating_sub(min_off);
+    if span > 64 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut strings = vec![0u8; span as usize];
+    if file.read_exact_at(&mut strings, min_off).is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name_at in offsets {
+        let rel = (name_at - min_off) as usize;
+        let Some(slice) = strings.get(rel..) else {
+            continue;
+        };
+        let Some(end) = slice.iter().take(LOCALE_NAME_MAX).position(|&b| b == 0) else {
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(&slice[..end]) else {
             continue;
         };
         if !is_locale_name(name) {

@@ -387,7 +387,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         ));
     }
     if let Some(tz) = &request.timezone {
-        if !target::timezones(&root).iter().any(|z| &z.name == tz) {
+        if !target::has_timezone(&root, tz) {
             return Err(unavailable(
                 format!("time zone '{tz}' is not in the target's zoneinfo"),
                 inspect_hint("timezones"),
@@ -414,7 +414,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
     }
     if let Some(keymap) = &request.keymap {
         let init = target.profile.init;
-        if !target::keymaps(&root, init).contains(keymap) {
+        if !target::has_keymap(&root, init, keymap) {
             return Err(unavailable(
                 format!("keymap '{keymap}' is not in the target"),
                 inspect_hint("keymaps"),
