@@ -297,7 +297,16 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         // Root reaches the helper directly (no guard pin to
         // /var/lib/recipe/ginux): for root the guard allows any image, and the
         // helper already applies images as root.
-        let scratch = format!("{r}/var/lib/recipe-install");
+        // Place scratch on ROOT_A when it has >= 2 GiB free so Recipe's
+        // journal::stage() renames files into ROOT_A in O(1) instead of
+        // copying ~1.8 GiB across partitions from /var (STATE). Fall back to
+        // /var/lib/recipe-install if ROOT_A is tight on space.
+        const MIN_ROOT_SCRATCH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        let scratch = if free_bytes_at(root.path()).unwrap_or(0) >= MIN_ROOT_SCRATCH_BYTES {
+            format!("{r}/.recipe-install")
+        } else {
+            format!("{r}/var/lib/recipe-install")
+        };
         // The release medium carries no package cache: the parts of the default set's downloads
         // are fetched first (`recupdate fetch-parts`, from the network or from
         // `--parts-from`). The live medium's memory cannot hold them, so their download folder
@@ -1071,4 +1080,16 @@ fn block_device(flag: &str, device: &Path) -> Result<(u32, u32)> {
     }
     let rdev = meta.rdev();
     Ok((libc::major(rdev), libc::minor(rdev)))
+}
+
+/// Available bytes on the filesystem containing `path`.
+fn free_bytes_at(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
