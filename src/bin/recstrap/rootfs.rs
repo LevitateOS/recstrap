@@ -146,6 +146,10 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
     let files = &manifest.files;
     let src_root = &mount_point;
 
+    let target_dev = fs::symlink_metadata(target)
+        .map_err(|e| Error::path_unresolvable(&target.to_string_lossy(), e))?
+        .dev();
+
     std::thread::scope(|s| {
         for _ in 0..workers {
             let next_idx = &next_idx;
@@ -155,6 +159,13 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
             let failed = &failed;
             let first_error = &first_error;
             s.spawn(move || {
+                struct WorkerGuard<'a>(&'a AtomicUsize);
+                impl Drop for WorkerGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Release);
+                    }
+                }
+                let _guard = WorkerGuard(active_workers);
                 let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
                 let mut xattr_names = vec![0u8; 4096];
                 let mut xattr_val = vec![0u8; 4096];
@@ -183,7 +194,6 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
                     }
                     done_entries.fetch_add(1 + item.hardlinks.len() as u64, Ordering::Relaxed);
                 }
-                active_workers.fetch_sub(1, Ordering::Release);
             });
         }
 
@@ -206,16 +216,20 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
     }
 
     // Restore directory metadata bottom-up so child writes do not clobber mtime.
+    // Skip pre-mounted cross-device mountpoints (e.g., `/mnt/boot` vfat).
     let mut xattr_names = vec![0u8; 4096];
     let mut xattr_val = vec![0u8; 4096];
     for dir in manifest.dirs.iter().rev() {
-        apply_dir_meta(
-            &mount_point.join(&dir.rel),
-            &target.join(&dir.rel),
-            dir,
-            &mut xattr_names,
-            &mut xattr_val,
-        )?;
+        let dst = target.join(&dir.rel);
+        if fs::symlink_metadata(&dst).is_ok_and(|m| m.dev() == target_dev) {
+            apply_dir_meta(
+                &mount_point.join(&dir.rel),
+                &dst,
+                dir,
+                &mut xattr_names,
+                &mut xattr_val,
+            )?;
+        }
     }
     apply_dir_meta(
         &mount_point,
