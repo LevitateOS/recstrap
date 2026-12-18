@@ -297,12 +297,15 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         // Root reaches the helper directly (no guard pin to
         // /var/lib/recipe/ginux): for root the guard allows any image, and the
         // helper already applies images as root.
-        // Place scratch on ROOT_A when it has >= 5 GiB free so Recipe's
-        // journal::stage() renames files into ROOT_A in O(1) instead of
-        // copying ~1.8 GiB across partitions from /var (STATE). Fall back to
-        // /var/lib/recipe-install if ROOT_A is tight on space.
+        // Place scratch on ROOT_A for a small set when it has >= 5 GiB free so
+        // Recipe's journal::stage() renames files into ROOT_A in O(1) instead
+        // of copying across partitions from /var (STATE). A desktop default
+        // set builds many overlapping dependency outputs and fills a 12 GiB
+        // ROOT_A, so it uses STATE like a tight ROOT_A does.
         const MIN_ROOT_SCRATCH_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-        let scratch = if free_bytes_at(root.path()).unwrap_or(0) >= MIN_ROOT_SCRATCH_BYTES {
+        let scratch = if !target.desktop
+            && free_bytes_at(root.path()).unwrap_or(0) >= MIN_ROOT_SCRATCH_BYTES
+        {
             format!("{r}/.recipe-install")
         } else {
             format!("{r}/var/lib/recipe-install")
