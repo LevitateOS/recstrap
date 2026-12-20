@@ -198,7 +198,7 @@ fn run(command: Commands, json: bool) -> Result<ExitCode> {
         }
         Commands::Apply { root, request, dry_run, passwords_stdin } => {
             let plan = make_plan(&root, request)?;
-            let (result, err) = apply::apply(plan, &ApplyOptions { dry_run, passwords_stdin, announce: !json && !dry_run });
+            let (result, err) = apply::apply(plan, &ApplyOptions { dry_run, passwords_stdin });
             if json {
                 println!("{}", to_json(&result));
             } else {

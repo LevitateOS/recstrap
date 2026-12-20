@@ -34,7 +34,8 @@ describes the extracted system. List setup choices as text with
 `recsetup inspect --root /mnt --list timezones` (also `locales`, `keymaps`,
 `shells`, `groups`, `users`, or `services`). `recsetup plan` previews commands;
 `recsetup apply` runs them and prints a line to stderr as each step starts
-(`recsetup: step 3/12: ...`). Every tool's `--help` includes usage examples.
+(`recsetup: step 3/12: ...`), also with `--json`, where stdout stays the single
+result. Every tool's `--help` includes usage examples.
 
 With `--json`, each stdout line is one event: `start` (the image's entry count and
 size, once it is mounted and counted), `progress` (entries copied, counted from
