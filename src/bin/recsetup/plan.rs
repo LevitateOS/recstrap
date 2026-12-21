@@ -919,6 +919,14 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         // request's, else the one the configuration step wrote into the
         // target.
         let mut extra = options.trim().to_string();
+        // Enable kernel auditing from boot, before userspace starts, unless the
+        // caller explicitly turned it off.
+        if !extra.split_whitespace().any(|word| word == "audit=1" || word == "audit=0") {
+            if !extra.is_empty() {
+                extra.push(' ');
+            }
+            extra.push_str("audit=1");
+        }
         if let Some(keymap) = request
             .keymap
             .clone()
