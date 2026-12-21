@@ -12,7 +12,7 @@ use recinit::live::{
 };
 use recpart::slot::{self, PartitionFacts, SlotCheck};
 use recpart::types::InstallMode;
-use distro_profile::DESKTOP_SESSION_GROUPS;
+use distro_profile::{Desktop, DESKTOP_SESSION_GROUPS};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -926,6 +926,19 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                 extra.push(' ');
             }
             extra.push_str("audit=1");
+        }
+        // A headless server starts in integrity lockdown by default: unsigned
+        // modules and kexec are refused, hibernation is off. A caller can still
+        // replace it with lockdown=none or lockdown=confidentiality.
+        if target.profile.desktop == Desktop::None
+            && !extra.split_whitespace().any(|word| {
+                word == "lockdown=integrity" || word == "lockdown=confidentiality" || word == "lockdown=none"
+            })
+        {
+            if !extra.is_empty() {
+                extra.push(' ');
+            }
+            extra.push_str("lockdown=integrity");
         }
         if let Some(keymap) = request
             .keymap
