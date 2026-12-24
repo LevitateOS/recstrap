@@ -90,8 +90,10 @@ fn entries_for(root: &Path, id_type: IdType) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for mount in &mounts {
         let file = root.relative(&mount.target);
-        let pass = if file == "/" {
-            1
+        // recinit checks `/` and `/var` in the initramfs before mounting them,
+        // so setting pass=0 avoids duplicate systemd-fsck / OpenRC fsck on boot.
+        let pass = if file == "/" || file == "/var" {
+            0
         } else if boot_fsck_supported(&mount.fstype) {
             2
         } else {
