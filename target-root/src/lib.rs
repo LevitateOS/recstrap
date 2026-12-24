@@ -550,12 +550,20 @@ fn temp_sibling(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.tmp-{}", std::process::id()))
 }
 
-fn commit_temp(tmp: &Path, path: &Path) -> io::Result<()> {
-    if let Err(err) = fs::rename(tmp, path) {
-        let err = io::Error::new(err.kind(), format!("renaming '{}' to '{}': {err}", tmp.display(), path.display()));
-        return Err(discard_temp(tmp, err));
-    }
+/// Give the flushed file `tmp` the name `path`, on the disk when this returns.
+/// The file is flushed once more under its new name: on vfat (the EFI
+/// partition) a rename writes only the name, and the file's place and size
+/// follow with the file itself. Without that a power cut leaves it empty.
+pub fn rename_durable(tmp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(tmp, path).map_err(|err| {
+        io::Error::new(err.kind(), format!("renaming '{}' to '{}': {err}", tmp.display(), path.display()))
+    })?;
+    File::open(path).and_then(|file| file.sync_all()).map_err(|err| at(path, err))?;
     sync_dir(parent_of(path)?)
+}
+
+fn commit_temp(tmp: &Path, path: &Path) -> io::Result<()> {
+    rename_durable(tmp, path).map_err(|err| if tmp.exists() { discard_temp(tmp, err) } else { err })
 }
 
 /// `err`, after removing the temp file; a temp file that cannot be removed
