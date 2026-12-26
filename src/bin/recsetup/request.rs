@@ -18,6 +18,10 @@ pub struct SetupRequest {
     /// The system `LANG`, such as `en_US.UTF-8`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// The locale whose dates, numbers, currency and paper sizes the system
+    /// uses, such as `nl_NL.UTF-8`. Unset: those of `locale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formats: Option<String>,
     /// The console keymap, such as `de` or `us`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keymap: Option<String>,
@@ -148,6 +152,9 @@ pub struct RequestFlags {
     /// System locale (LANG), such as en_US.UTF-8
     #[arg(long)]
     pub locale: Option<String>,
+    /// Locale for dates, numbers, currency and paper sizes, such as nl_NL.UTF-8 (without it: those of --locale)
+    #[arg(long)]
+    pub formats: Option<String>,
     /// Console keymap, such as de
     #[arg(long)]
     pub keymap: Option<String>,
@@ -251,6 +258,7 @@ impl RequestFlags {
         };
         set(&mut request.timezone, self.timezone);
         set(&mut request.locale, self.locale);
+        set(&mut request.formats, self.formats);
         set(&mut request.keymap, self.keymap);
         set(&mut request.hostname, self.hostname);
         set(&mut request.autologin, self.autologin);

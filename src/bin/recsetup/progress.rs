@@ -385,6 +385,7 @@ fn boot_only(request: &SetupRequest) -> bool {
     request.boot.is_some()
         && request.timezone.is_none()
         && request.locale.is_none()
+        && request.formats.is_none()
         && request.keymap.is_none()
         && request.hostname.is_none()
         && !request.root_password

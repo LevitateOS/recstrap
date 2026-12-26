@@ -27,6 +27,8 @@ pub enum Section {
     Software,
     Timezone,
     Locale,
+    /// The locale of dates, numbers, currency and paper sizes.
+    Formats,
     Keymap,
     Hostname,
     Users,
@@ -385,6 +387,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
     let machine_id = request.machine_id || request.boot.as_ref().is_some_and(|b| b.mode==InstallMode::Ab);
     let personalization = request.timezone.is_some()
         || request.locale.is_some()
+        || request.formats.is_some()
         || request.keymap.is_some()
         || request.hostname.is_some()
         || !request.users.is_empty()
@@ -411,17 +414,29 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
             &["timezone", tz],
         );
     }
-    if let Some(locale) = &request.locale {
-        if !target::locales(&root, target.profile.libc)?.iter().any(|c| &c.name == locale) {
-            return Err(unavailable(
-                format!("locale '{locale}' is not available in the target"),
-                inspect_hint("locales"),
-            ));
+    if request.locale.is_some() || request.formats.is_some() {
+        let available = target::locales(&root, target.profile.libc)?;
+        for locale in request.locale.iter().chain(&request.formats) {
+            if !available.iter().any(|c| &c.name == locale) {
+                return Err(unavailable(
+                    format!("locale '{locale}' is not available in the target"),
+                    inspect_hint("locales"),
+                ));
+            }
         }
+    }
+    if let Some(locale) = &request.locale {
         b.setup(
             Section::Locale,
             format!("Set the system locale to {locale}"),
             &["locale", locale],
+        );
+    }
+    if let Some(formats) = &request.formats {
+        b.setup(
+            Section::Formats,
+            format!("Write dates, numbers and currency the way of {formats}"),
+            &["formats", formats],
         );
     }
     if let Some(keymap) = &request.keymap {

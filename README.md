@@ -140,7 +140,7 @@ and everything else above the base are group recipes installed through Recipe
 and test helpers are a separate overlay and are never deployed by recstrap.
 
 `recsetup` validates user choices and invokes that target-side setup program for
-timezone, locale, keymap, hostname, accounts, machine identity and services.
+timezone, locale, formats, keymap, hostname, accounts, machine identity and services.
 
 On the release medium, which carries the default software set
 (`/usr/lib/recsetup/default-set`: its `list` and `recipes/`) but **no package
