@@ -72,6 +72,14 @@ options are replaced with `umask=0077`, so only root can read the kernels,
 initramfs images and `loader/random-seed` on it. `recpart apply` mounts the ESP
 with the same option.
 
+A folder of a partition that is mounted a second time elsewhere (a bind mount) gets a
+`bind` line naming that folder's path in the target. When the whole partition is not
+mounted in the target, the folder gets a warning and no line. btrfs subvolumes are named
+by `subvol=` instead, and a network share keeps the source it was mounted from.
+
+A swap line already in the fstab counts as the same swap whichever name it uses for the
+partition (PARTUUID, UUID, label or device path).
+
 ## What It Does
 
 1. Reads the mount table (`/proc/self/mountinfo`) for filesystems under `<ROOT>`

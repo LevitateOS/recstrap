@@ -46,7 +46,9 @@ The shell setup flow needs no app: `recfstab /mnt` previews mount
 entries, `recfstab /mnt --write` writes them, and `recsetup inspect --root /mnt`
 describes the extracted system. List setup choices as text with
 `recsetup inspect --root /mnt --list timezones` (also `locales`, `keymaps`,
-`shells`, `groups`, `users`, or `services`). On a musl system (AcornOS),
+`shells`, `groups`, `users`, or `services`). On OpenRC the service list leaves
+out the start-up system's internal scripts that no runlevel starts; `--service`
+still takes their names. On a musl system (AcornOS),
 `--locale` and `--formats` also take any other `ll_CC.UTF-8` name, such as
 `pl_PL.UTF-8`, with a warning: musl has no locale data for it, so programs
 translate their own messages and dates and numbers use the C form.
@@ -80,6 +82,13 @@ permissions and attributes from the image like all others; only a FAT filesystem
 2. Finds rootfs (auto-detect or `--rootfs`)
 3. Mounts EROFS read-only and copies files into target
 4. Verifies extraction
+
+The copy puts the image's settings back over the ones `recsetup` made, so
+recstrap removes `/var/lib/recsetup/apply.json` from the target before it
+copies, and a later `recsetup apply` runs every step again. What Recipe
+installed stays recorded. An A/B install whose `recab init` already ran starts
+again from the disk step. A link in the target where the image has a folder or
+a file is replaced by that folder or file.
 
 The image is mounted in a private mount namespace that recstrap enters before
 mounting (as recchroot does): the mount is never visible to the host and
@@ -181,9 +190,11 @@ failed or was cut off; the same install then does only that). Otherwise the
 software step is left out, and only the removal of downloads or a work folder an
 earlier run left in the target is planned.
 
-The software step comes before the accounts (users join the groups the software
-brings) and before the boot step (on A/B both roots get it); a medium without a
-default set installs the base system alone. The desktop's keyboard layout is
+The software step comes before the accounts and before the boot step (on A/B
+both roots get it); a medium without a default set installs the base system
+alone. Of the groups the software brings, only the desktop session's own are
+joined, by themselves; a group or a service that a request names must already be
+in the extracted system, or `plan` refuses it. The desktop's keyboard layout is
 looked up in the target when its step runs (`recsetup x11-keyboard`), after the
 software step brought the keyboard data. systemd's `kbd-model-map` names the
 layout for a console keymap: the target's, or the copy recsetup carries
@@ -244,11 +255,17 @@ type, filesystem, label) and the verdict. `apply` runs the check again right
 before the boot step. `recab init` adds the content check and stays the
 authority.
 
+`plan` also refuses what `recab init` would refuse only at the end: an A/B request
+with `--no-initrd`, or with an encrypted root A and no `--disk-key`.
+
 Apply records its request, target filesystem identity and completed commands in
 `/var/lib/recsetup/apply.json`, under a separate apply lock. Passwords are never
 stored, so the passwords step always runs and every run of a request that sets
 passwords needs `--passwords-stdin`. A password under 8 characters is set, and
-apply's result warns that it is weak. A new request is weighed against the saved
+apply's result warns that it is weak. A finished step whose result is gone from
+the target (a user removed, automatic login or the guest session turned off by
+hand) is forgotten: it runs again when asked for and is not listed as left
+over. A new request is weighed against the saved
 one by these rules, in order:
 
 1. Saved for another filesystem, or in another format version: refused (remove

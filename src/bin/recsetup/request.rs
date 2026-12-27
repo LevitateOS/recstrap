@@ -12,7 +12,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetupRequest {
-    /// A zone from the target's zoneinfo, such as `Europe/Amsterdam`, or `UTC`.
+    /// A zone from the target's zoneinfo, such as `Europe/Amsterdam` or `UTC`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
     /// The system `LANG`, such as `en_US.UTF-8`.
@@ -134,7 +134,7 @@ pub struct BootRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub take_fallback: bool,
     /// A/B on an encrypted install: the disk key recpart made
-    /// (`/run/recpart/disk.key`, passed through to `recab init --disk-key`).
+    /// (`/run/recpart/disk-<disk>.key`, passed through to `recab init --disk-key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_key: Option<PathBuf>,
 }

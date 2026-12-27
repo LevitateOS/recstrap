@@ -83,7 +83,10 @@ fn main() -> ExitCode {
             }
         })
     } else {
-        generate(&args.root, id_type).map(|entries| {
+        generate(&args.root, id_type).map(|(entries, warnings)| {
+            for warning in &warnings {
+                eprintln!("recfstab: warning: {warning}");
+            }
             for entry in entries {
                 println!("{entry}");
             }

@@ -14,6 +14,7 @@
 
 use crate::error::{Error, Result};
 use target_root::is_root;
+use nix::errno::Errno;
 use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -225,17 +226,26 @@ impl Session {
         let mut failures = Vec::new();
         let mut still_mounted = Vec::new();
         for target in self.mounts.drain(..).rev() {
-            if let Err(e) = umount2(&target, MntFlags::MNT_DETACH) {
-                failures.push(Error::unmount_failed(&target, e));
-                still_mounted.push(target);
+            match umount2(&target, MntFlags::MNT_DETACH) {
+                // Not mounted any more (the command unmounted it), or the file
+                // under it is gone (another session on the target removed the
+                // placeholder it had made).
+                Ok(()) | Err(Errno::EINVAL | Errno::ENOENT) => {}
+                Err(e) => {
+                    failures.push(Error::unmount_failed(&target, e));
+                    still_mounted.push(target);
+                }
             }
         }
         for file in self.created_files.drain(..) {
             if still_mounted.contains(&file) {
                 continue;
             }
-            if let Err(e) = fs::remove_file(&file) {
-                failures.push(Error::remove_failed(&file, e));
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    failures.push(Error::remove_failed(&file, e));
+                }
+                _ => {}
             }
         }
         for dir in self.created_dirs.drain(..).rev() {

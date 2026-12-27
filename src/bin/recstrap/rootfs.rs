@@ -115,6 +115,7 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
             available / (1024 * 1024),
         ));
     }
+    forget_setup_progress(target)?;
     if events {
         println!(
             "{}",
@@ -263,11 +264,30 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
     let entries = done_entries.load(Ordering::Relaxed);
     let bytes = used_bytes(target)?.saturating_sub(used_at_start);
     if events {
+        let bytes = done_bytes.load(Ordering::Relaxed);
         println!("{}", to_json_line(&StrapEvent::Progress { entries, bytes }));
     }
 
     session.close()?;
     Ok((entries, bytes))
+}
+
+/// The copy puts the image's settings back over the ones recsetup made, so its
+/// list of finished steps goes: a later apply runs every step again. A list
+/// behind a link is not the target's and stays.
+fn forget_setup_progress(target: &Path) -> Result<()> {
+    let mut path = target.to_path_buf();
+    for name in ["var", "lib", "recsetup"] {
+        path.push(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+    }
+    path.push("apply.json");
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::remove_failed(&path, e)),
+        _ => Ok(()),
+    }
 }
 
 fn walk_erofs(root: &Path) -> Result<Manifest> {
@@ -390,7 +410,17 @@ fn walk_erofs(root: &Path) -> Result<Manifest> {
     })
 }
 
+/// Removes a link the target has at `path`, so that what the image holds there
+/// is made in the target itself and not wherever the link leads.
+fn remove_link(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::remove_file(path).map_err(|e| Error::remove_failed(path, e))?;
+    }
+    Ok(())
+}
+
 fn create_dir_writable(dst: &Path) -> Result<()> {
+    remove_link(dst)?;
     match fs::create_dir(dst) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -417,11 +447,13 @@ fn copy_file_work(
 
     let mut src = File::open(&src_path)
         .map_err(|e| Error::extraction_failed(format!("opening {}: {e}", src_path.display())))?;
+    remove_link(&dst_path)?;
     let mut dst = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&dst_path)
         .map_err(|e| Error::extraction_failed(format!("creating {}: {e}", dst_path.display())))?;
 

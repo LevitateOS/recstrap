@@ -93,7 +93,7 @@
       "type": "object"
     },
     {
-      "description": "Copied so far: entries, and bytes of file data. The last one gives what\nthe target's filesystem gained (allocated space, so it can run past\n`total_bytes`).",
+      "description": "Copied so far: entries, and bytes of file data.",
       "properties": {
         "bytes": {
           "format": "uint64",
@@ -131,6 +131,7 @@
       "type": "object"
     },
     {
+      "description": "The copy and its check succeeded. `bytes` is what the target's\nfilesystem gained (allocated space, so it can run past `total_bytes`).",
       "properties": {
         "bytes": {
           "format": "uint64",

@@ -152,7 +152,7 @@ pub struct Target {
     /// logged in by its display manager by themselves.
     pub desktop: bool,
     pub admin: Admin,
-    /// The time zone database is installed (without it only UTC exists).
+    /// The time zone database is installed.
     pub has_zoneinfo: bool,
     /// The shell of new users: root's login shell in the target.
     pub default_shell: String,
@@ -274,13 +274,31 @@ pub fn choices(root: &Root, target: &Target) -> Result<Choices> {
         shells: shells(root, target)?,
         groups: account_names(root, "etc/group")?,
         users: account_names(root, "etc/passwd")?,
-        services: services(root, target.profile.init)?,
+        services: offered_services(root, target.profile.init)?,
     })
+}
+
+/// Start-up scripts that come with OpenRC and udev and are not services to
+/// choose: other scripts pull them in, or the system does without them.
+const OPENRC_INTERNAL: &[&str] = &[
+    "binfmt", "cgroups", "firstboot", "fsck", "hwdrivers", "localmount", "machine-id", "modloop",
+    "mtab", "net-online", "osclock", "procfs", "root", "save-termencoding", "sysfs", "sysfsconf",
+    "sysv-initctl", "termencoding", "udev-postmount", "user",
+];
+
+/// The services listed to choose from: all of them, except that OpenRC's
+/// internal scripts are left out unless a runlevel already starts them. A
+/// request may still name any of [`services`].
+fn offered_services(root: &Root, init: InitSystem) -> Result<Vec<ServiceChoice>> {
+    let mut services = services(root, init)?;
+    if init == InitSystem::Openrc {
+        services.retain(|s| !s.enabled_in.is_empty() || !OPENRC_INTERNAL.contains(&s.name.as_str()));
+    }
+    Ok(services)
 }
 
 pub fn timezones(root: &Root) -> Vec<TimezoneChoice> {
     let mut zones = BTreeSet::new();
-    zones.insert(TimezoneChoice { name: "UTC".to_string(), region: String::new() });
     if let Ok(base) = root.resolve(ZONEINFO) {
         collect_zones(&base, "", &mut zones);
     }

@@ -834,6 +834,25 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                     .fix("pass the other slot's partition as --slot-b (recpart apply reports both)"));
                 }
                 let check = check_slot_b(a, b_dev, boot.slot_b_erase.as_deref())?;
+                // What recab init refuses, said before any step runs.
+                if initrd.is_none() {
+                    return Err(invalid(
+                        "an A/B installation boots through its installed initramfs (--initrd)",
+                        "leave --no-initrd out",
+                    ));
+                }
+                if check.slot_a.filesystem.as_deref() == Some("crypto_LUKS") && boot.disk_key.is_none() {
+                    let fix = match &check.slot_a.disk {
+                        Some(disk) => {
+                            format!("pass `--disk-key {}`", recpart::passphrase::disk_key_path(disk))
+                        }
+                        None => "pass the key_file `recpart apply` reported as --disk-key".to_string(),
+                    };
+                    return Err(invalid(
+                        "root A is encrypted, so recab needs the disk key recpart made",
+                        fix,
+                    ));
+                }
                 if boot.slot_b_erase.is_some() {
                     let mut why = check.problems.clone();
                     if why.is_empty() {

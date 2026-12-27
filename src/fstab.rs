@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,19 +55,19 @@ impl fmt::Display for Entry {
             escape(&self.spec),
             escape(&self.file),
             self.fstype,
-            self.options,
+            escape(&self.options),
             self.pass
         )
     }
 }
 
 /// Entries for everything the target under `root_arg` needs in its fstab.
-pub fn generate(root_arg: &str, id_type: IdType) -> Result<Vec<Entry>> {
+pub fn generate(root_arg: &str, id_type: IdType) -> Result<(Vec<Entry>, Vec<String>)> {
     entries_for(&crate::session::resolve_target(root_arg)?, id_type)
 }
 
 /// [`generate`] for a resolved (canonical) root.
-fn entries_for(root: &Path, id_type: IdType) -> Result<Vec<Entry>> {
+fn entries_for(root: &Path, id_type: IdType) -> Result<(Vec<Entry>, Vec<String>)> {
     let root = Root(root.to_string_lossy().into_owned());
 
     let mut mounts: Vec<Mount> = Vec::new();
@@ -75,8 +75,8 @@ fn entries_for(root: &Path, id_type: IdType) -> Result<Vec<Entry>> {
         if !root.contains(&mount.target) || !mount.is_storage() {
             continue;
         }
-        // The last mount on a path is the visible one.
-        mounts.retain(|m| m.target != mount.target);
+        // A later mount hides everything at or below its path.
+        mounts.retain(|m| !Path::new(&m.target).starts_with(&mount.target));
         mounts.push(mount);
     }
 
@@ -88,8 +88,37 @@ fn entries_for(root: &Path, id_type: IdType) -> Result<Vec<Entry>> {
     }
 
     let mut entries = Vec::new();
+    let mut warnings = Vec::new();
     for mount in &mounts {
         let file = root.relative(&mount.target);
+        // A folder of a partition shown in a second place is a bind mount of
+        // that folder, not the filesystem. btrfs names its subvolume in the
+        // options instead, and a network share its folder in the source.
+        if mount.device().is_some() && mount.root != Path::new("/") && mount.fstype != "btrfs" {
+            let top = mounts
+                .iter()
+                .find(|top| top.source == mount.source && top.root == Path::new("/"));
+            let Some(top) = top else {
+                warnings.push(format!(
+                    "{file} shows the folder {} of {}, which is not mounted in the target as a whole: it gets no entry",
+                    mount.root.display(),
+                    mount.source
+                ));
+                continue;
+            };
+            let inside = mount.root.strip_prefix("/").unwrap_or(&mount.root);
+            let source = Path::new(&root.relative(&top.target)).join(inside);
+            let read_only = mount.options.split(',').any(|o| o == "ro");
+            entries.push(Entry {
+                origin: mount.source.clone(),
+                spec: source.to_string_lossy().into_owned(),
+                file,
+                fstype: "none".into(),
+                options: if read_only { "bind,ro" } else { "bind" }.into(),
+                pass: 0,
+            });
+            continue;
+        }
         let pass = if file == "/" {
             1
         } else if boot_fsck_supported(&mount.fstype) {
@@ -143,7 +172,7 @@ fn entries_for(root: &Path, id_type: IdType) -> Result<Vec<Entry>> {
     if entries.is_empty() {
         return Err(Error::no_filesystems(&root.0));
     }
-    Ok(entries)
+    Ok((entries, warnings))
 }
 
 /// What `--write` does with the target's fstab.
@@ -163,7 +192,7 @@ pub enum Write {
 pub fn report(root_arg: &str, id_type: IdType, write: Write) -> Result<FstabResult> {
     let root = crate::session::resolve_target(root_arg)?;
     let root_str = root.to_string_lossy().into_owned();
-    let entries = entries_for(&root, id_type)?;
+    let (entries, mut warnings) = entries_for(&root, id_type)?;
     let fstab_path = root.join("etc/fstab");
     let existing = read_existing(&fstab_path)?;
     let existing: Vec<ExistingEntry> = existing
@@ -174,7 +203,6 @@ pub fn report(root_arg: &str, id_type: IdType, write: Write) -> Result<FstabResu
         })
         .collect();
 
-    let mut warnings = Vec::new();
     if !entries.iter().any(|e| e.file == "/") {
         warnings.push(format!(
             "nothing is mounted at {root_str} itself, so the target's / gets no entry"
@@ -236,10 +264,24 @@ pub fn report(root_arg: &str, id_type: IdType, write: Write) -> Result<FstabResu
 /// An existing line describes the entry's mount point, or for swap, its device or file.
 fn describes_same(entry: &Entry, line: &ExistingEntry) -> bool {
     if entry.file == "none" {
-        line.fstype == "swap" && line.spec == entry.spec
+        // A swap partition has several names: PARTUUID=, UUID=, /dev/...
+        line.fstype == "swap"
+            && (line.spec == entry.spec
+                || (entry.origin.starts_with("/dev/")
+                    && device_of(&line.spec).is_some_and(|d| device_of(&entry.origin) == Some(d))))
     } else {
         line.file == entry.file
     }
+}
+
+/// The device an fstab spec leads to; `None` when it leads to none.
+fn device_of(spec: &str) -> Option<PathBuf> {
+    let device = match spec.split_once('=') {
+        Some((tag, value)) => target_root::device_with_tag(tag, value.trim_matches('"')).ok()??,
+        None if spec.starts_with("/dev/") => PathBuf::from(spec),
+        None => return None,
+    };
+    device.canonicalize().ok()
 }
 
 /// The fstab's active lines, unescaped; a missing fstab has none.
@@ -330,6 +372,8 @@ impl Root {
 struct Mount {
     target: String,
     source: String,
+    /// The folder of the filesystem that is mounted (`/` for all of it).
+    root: PathBuf,
     fstype: String,
     options: String,
 }
@@ -354,6 +398,7 @@ fn list_mounts() -> Result<Vec<Mount>> {
         .map(|mount| Mount {
             target: mount.mount_point.to_string_lossy().into_owned(),
             source: mount.source,
+            root: mount.root,
             fstype: mount.fstype,
             options: mount.options,
         })

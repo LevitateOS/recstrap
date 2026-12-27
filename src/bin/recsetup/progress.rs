@@ -25,6 +25,8 @@
 //! from stdin), so it cannot be matched as done.
 use crate::plan::{shell_quote, Action, Plan, Step, SETUP_PROGRAM};
 use crate::request::SetupRequest;
+use crate::target::{account_names, Root};
+use distro_profile::PackageBackend;
 use install_tools::error::{Code, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::os::{
@@ -122,6 +124,42 @@ fn finished_of(completed: &[String]) -> Finished {
         }
     }
     done
+}
+
+/// The value the login screen's settings give `key`, if any.
+fn login_setting<'a>(settings: &'a str, key: &str) -> Option<&'a str> {
+    settings
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, value)| value.trim())
+}
+
+/// Forgets the finished account commands whose result the target no longer has
+/// (the user removed, automatic login or the guest session turned off by hand):
+/// they are neither left over nor done.
+fn forget_undone(root: &Root, completed: &mut Vec<String>) -> Result<()> {
+    let users = account_names(root, "etc/passwd")?;
+    let login = root.read("etc/reclogin.conf")?.unwrap_or_default();
+    let autologin = login_setting(&login, "autologin").is_some_and(|user| !user.is_empty());
+    let guest = login_setting(&login, "guest") == Some("on");
+    completed.retain(|command| {
+        let done = finished_of(std::slice::from_ref(command));
+        done.users.iter().all(|user| users.contains(user))
+            && (done.autologin.is_none() || autologin)
+            && (!done.guest || guest)
+    });
+    Ok(())
+}
+
+/// Whether root's password is locked (or empty) in the target.
+fn root_locked(root: &Root) -> bool {
+    let shadow = root.read("etc/shadow").ok().flatten().unwrap_or_default();
+    shadow
+        .lines()
+        .find_map(|line| line.strip_prefix("root:"))
+        .map(|rest| rest.split(':').next().unwrap_or_default())
+        .is_some_and(|hash| hash.is_empty() || hash.starts_with(['!', '*']))
 }
 
 impl Progress {
@@ -304,6 +342,7 @@ fn decide(plan: &Plan, saved: Option<Saved>, filesystem: String) -> Result<(Save
     }
     // 2. The same request resumes.
     if let Some(mut s) = saved {
+        forget_undone(&plan.root, &mut s.completed)?;
         if !overrides.restart && identity(s.request.clone()) == identity(request.clone()) {
             s.request = request;
             return Ok((s, Vec::new()));
@@ -364,7 +403,7 @@ fn decide_changed(
     // boot-only request names no configuration, so it undoes nothing and is not
     // compared. --restart repeats steps but undoes nothing, so it is compared.
     if !boot_over_config && !boot_only(&plan.request) {
-        let residue = residue(&r, &s, earlier.as_ref(), &plan.request);
+        let residue = residue(plan, &s, earlier.as_ref());
         if !residue.is_empty() && !overrides.keep_earlier {
             let mut text = String::from(
                 "refused: the earlier, unfinished attempt changed things this request does not undo:\n",
@@ -442,9 +481,14 @@ fn unfinished_configuration(plan: &Plan, s: &Saved, earlier: Option<&SetupReques
 
 /// What the earlier, unfinished attempt left that `new` neither repeats nor
 /// undoes, each with the command that undoes it.
-fn residue(r: &str, s: &Saved, earlier: Option<&SetupRequest>, new: &SetupRequest) -> Vec<String> {
+fn residue(plan: &Plan, s: &Saved, earlier: Option<&SetupRequest>) -> Vec<String> {
+    let new = &plan.request;
     let done = finished_of(&s.completed);
-    let root = shell_quote(r);
+    let root = shell_quote(&plan.root.path().display().to_string());
+    let remove_user = match plan.target.profile.packages {
+        PackageBackend::Apk => "deluser --remove-home",
+        PackageBackend::Rpm => "userdel -r",
+    };
     let mut items = Vec::new();
     if let (Some(user), None) = (&done.autologin, &new.autologin) {
         items.push(format!(
@@ -472,10 +516,10 @@ fn residue(r: &str, s: &Saved, earlier: Option<&SetupRequest>, new: &SetupReques
         };
         match (before, after) {
             (_, None) => items.push(format!(
-                "it created user '{name}'; this request does not name '{name}'. To remove it:\n    recchroot {root} -- userdel -r {name}"
+                "it created user '{name}'; this request does not name '{name}'. To remove it:\n    recchroot {root} -- {remove_user} {name}"
             )),
             (Some(b), Some(a)) if b.admin != a.admin || b.groups != a.groups || b.shell != a.shell => items.push(format!(
-                "it created user '{name}' {}; this request names '{name}' {}. An existing user is left as it is. To create it again:\n    recchroot {root} -- userdel -r {name}",
+                "it created user '{name}' {}; this request names '{name}' {}. An existing user is left as it is. To create it again:\n    recchroot {root} -- {remove_user} {name}",
                 describe(b),
                 describe(a)
             )),
@@ -483,7 +527,7 @@ fn residue(r: &str, s: &Saved, earlier: Option<&SetupRequest>, new: &SetupReques
         }
     }
     let root_password_before = earlier.is_some_and(|e| e.root_password);
-    if done.passwords && root_password_before && !new.root_password {
+    if done.passwords && root_password_before && !new.root_password && !root_locked(&plan.root) {
         items.push(format!(
             "it set a password for root; this request does not. To lock root again:\n    recchroot {root} -- passwd -l root"
         ));
