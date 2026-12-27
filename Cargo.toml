@@ -1,11 +1,12 @@
 [package]
 name = "recstrap"
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "LevitateOS install tools: recstrap (extract the rootfs), recchroot (enter it), recfstab (generate its fstab), recsetup (configure and boot it)"
+description = "Install tools for LevitateOS, EmberOS and AcornOS: recstrap (extract the system), recfstab (write its fstab), recchroot (enter it), recsetup (configure it and make it boot)"
+repository = "https://github.com/LevitateOS/recstrap"
 
 [lib]
 name = "install_tools"

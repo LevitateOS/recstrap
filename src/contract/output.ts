@@ -11,7 +11,7 @@ export function readStrapEvent(line: string): StrapEvent | null {
 }
 
 /** A failed recstrap or recfstab run's error: the last JSON object on stderr (messages
- * from mount or cp can come before it); null when there is none. */
+ * from mount can come before it); null when there is none. */
 export function readErrorPayload(stderr: string): ErrorPayload | null {
 	const trimmed = stderr.trim();
 	const start = trimmed.lastIndexOf("\n{");

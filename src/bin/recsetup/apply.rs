@@ -57,6 +57,10 @@ pub struct ApplyOptions {
     pub passwords_stdin: bool,
 }
 
+/// A password with fewer characters is set, with a warning that it is weak (the
+/// install app `system-setup` asks once more below the same length).
+const SHORT_PASSWORD: usize = 8;
+
 /// A line of a step's stdout that the result repeats as a warning.
 pub const STEP_WARNING: &str = "recsetup: warning: ";
 
@@ -102,6 +106,12 @@ pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
             Err(e) => return (result(&plan, opts, warnings, plan_records(&plan, Status::NotRun), Some(&e)), Some(e)),
         }
     };
+
+    for (user, password) in passwords.iter().flat_map(|p| p.lines()).filter_map(|l| l.split_once(':')) {
+        if password.chars().count() < SHORT_PASSWORD {
+            warnings.push(format!("the password of {user} is weak: it has fewer than {SHORT_PASSWORD} characters"));
+        }
+    }
 
     if opts.dry_run {
         return (result(&plan, opts, warnings, plan_records(&plan, Status::Planned), None), None);

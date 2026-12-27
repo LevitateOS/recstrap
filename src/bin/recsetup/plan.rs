@@ -12,7 +12,7 @@ use recinit::live::{
 };
 use recpart::slot::{self, PartitionFacts, SlotCheck};
 use recpart::types::InstallMode;
-use distro_profile::{Desktop, DESKTOP_SESSION_GROUPS};
+use distro_profile::{Desktop, Libc, DESKTOP_SESSION_GROUPS};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -433,11 +433,21 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
     if request.locale.is_some() || request.formats.is_some() {
         let available = target::locales(&root, target.profile.libc)?;
         for locale in request.locale.iter().chain(&request.formats) {
-            if !available.iter().any(|c| &c.name == locale) {
+            if available.iter().any(|c| &c.name == locale) {
+                continue;
+            }
+            // musl needs no locale data to take a name; glibc does.
+            if target.profile.libc != Libc::Musl || !target::is_language_locale(locale) {
                 return Err(unavailable(
                     format!("locale '{locale}' is not available in the target"),
                     inspect_hint("locales"),
                 ));
+            }
+            let warning = format!(
+                "musl has no locale data for {locale}: programs translate their own messages, dates and numbers use the C form"
+            );
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
             }
         }
     }

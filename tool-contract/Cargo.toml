@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "How an install tool exports its machine-read contract (JSON Schemas, TypeScript declarations, protocol constants) for `cargo xtask gen`"
+repository = "https://github.com/LevitateOS/recstrap"
 
 [dependencies]
 anyhow = { workspace = true }

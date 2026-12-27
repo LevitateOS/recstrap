@@ -498,6 +498,18 @@ fn is_locale_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-@".contains(c))
 }
 
+/// `ll_CC.UTF-8` (`pl_PL.UTF-8`): a UTF-8 locale of a language in a country.
+pub fn is_language_locale(name: &str) -> bool {
+    name.strip_suffix(".UTF-8")
+        .and_then(|name| name.split_once('_'))
+        .is_some_and(|(language, country)| {
+            (2..=3).contains(&language.len())
+                && language.bytes().all(|b| b.is_ascii_lowercase())
+                && country.len() == 2
+                && country.bytes().all(|b| b.is_ascii_uppercase())
+        })
+}
+
 /// Every locale the target can use as it is: glibc's compiled locales (its
 /// directories, and every UTF-8 name in its locale archive), or musl's
 /// (musl compiles nothing; its locale files only translate messages).

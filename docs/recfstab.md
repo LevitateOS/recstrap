@@ -98,16 +98,8 @@ Every failure prints an `E0NN` code; the number is also the exit status. The cod
 
 ## Building
 
-```bash
-cargo build --release
-```
+recfstab is built together with the other install tools: see [Building](../README.md#building).
 
 ## License
 
-MIT OR Apache-2.0
-
-CLI integration checks use the real mount table and require Linux with a block-backed root filesystem plus `blkid`. A command error or empty successful output fails the mount checks.
-
-```bash
-cargo test -p recfstab --test integration
-```
+MIT OR Apache-2.0.

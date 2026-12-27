@@ -1,12 +1,26 @@
 # recstrap
 
-This crate builds the LevitateOS install tools: `recstrap` (below), [`recchroot`](docs/recchroot.md), [`recfstab`](docs/recfstab.md) and `recsetup`, which configures and boots the extracted system (time zone, locale, keymap, hostname, accounts, systemd-boot, boot entries, machine id, services) with plan/apply JSON and the target setup program installed by Recipe; its page is `docs/content/src/content/05-rec-tooling/14-recsetup.ts` in the superproject.
+The tools that put LevitateOS, EmberOS or AcornOS on a disk, one step at a time. Each does one job and leaves the rest to you, much like Arch's install scripts.
 
-Extracts LevitateOS EROFS rootfs to a target directory. Like `pacstrap` for Arch - just extraction, nothing else.
+| Tool | What it does | Like |
+| --- | --- | --- |
+| `recstrap` | Copies the system from the live medium to the mounted disk | `pacstrap` |
+| [`recfstab`](docs/recfstab.md) | Writes the list of filesystems to mount at boot | `genfstab` |
+| [`recchroot`](docs/recchroot.md) | Opens a shell in the new system | `arch-chroot` |
+| [`recsetup`](https://www.levitateos.org/docs/recsetup) | Sets time zone, language, keyboard, host name, accounts and services, installs the default software and makes the disk boot | |
 
-## Status
+They are on the live ISOs, so to install a system you do not need this repository: [download an ISO](https://www.levitateos.org/download) and follow its installation guide. Partitioning comes first, with [`recpart`](https://github.com/LevitateOS/recpart) or your own tools.
 
-**Beta.** Used by the install scenarios. Twelve pre-flight checks, distinct exit codes.
+With the disk mounted at `/mnt`, as root:
+
+```sh
+recstrap /mnt
+recfstab /mnt --write
+recsetup inspect --root /mnt
+recsetup plan --root /mnt --hostname my-pc --timezone Europe/Brussels
+```
+
+`inspect` and `plan` change nothing; `recsetup apply` runs what `plan` showed. `recsetup apply --help` lists the choices for accounts and the boot loader. The rest of this page describes `recstrap` first and `recsetup` after it.
 
 ## Usage
 
@@ -32,18 +46,20 @@ The shell setup flow needs no app: `recfstab /mnt` previews mount
 entries, `recfstab /mnt --write` writes them, and `recsetup inspect --root /mnt`
 describes the extracted system. List setup choices as text with
 `recsetup inspect --root /mnt --list timezones` (also `locales`, `keymaps`,
-`shells`, `groups`, `users`, or `services`). `recsetup plan` previews commands;
+`shells`, `groups`, `users`, or `services`). On a musl system (AcornOS),
+`--locale` and `--formats` also take any other `ll_CC.UTF-8` name, such as
+`pl_PL.UTF-8`, with a warning: musl has no locale data for it, so programs
+translate their own messages and dates and numbers use the C form.
+`recsetup plan` previews commands;
 `recsetup apply` runs them and prints a line to stderr as each step starts
 (`recsetup: step 3/12: ...`) and passes on what the step writes to stderr as it
 arrives, also with `--json`, where stdout stays the single result. Every tool's `--help` includes usage examples.
 
 With `--json`, each stdout line is one event: `start` (the image's entry count and
-size, once it is mounted and counted), `progress` (entries copied, counted from
-`cp -v`, and bytes in use on the target's filesystem since the start; about five a
-second), `verify`, and `done`. `--check --json` prints one `checked` event (the image,
+size, once it is mounted and counted), `progress` (entries and bytes copied so far; about five a second), `verify`, and `done`. `--check --json` prints one `checked` event (the image,
 its size, the target's free space). A failure prints the shared error document (`code`,
-`message`, `remediation`) to stderr as its last JSON object; messages from `mount` or
-`cp` can come before it. The types are `StrapEvent` and `ErrorPayload` in
+`message`, `remediation`) to stderr as its last JSON object; messages from `mount` can
+come before it. The types are `StrapEvent` and `ErrorPayload` in
 [`src/output.rs`](src/output.rs), with JSON Schemas in `docs/schemas/` written by
 `cargo xtask gen`.
 
@@ -97,7 +113,7 @@ This is intentional. Manual install like Arch.
 | 6 | Target empty | `--allow-nonempty` or `--force` |
 | 7 | Enough free space (at least 2 GiB) | No |
 | 8 | Rootfs image found | No |
-| 9 | Rootfs is a file | No |
+| 9 | Rootfs is an image file or a partition holding one | No |
 | 10 | Rootfs is not inside the target | No |
 | 11 | Rootfs is an EROFS image | No |
 | 12 | The kernel supports EROFS | No |
@@ -124,17 +140,7 @@ Every failure prints an `E0NN` code; the number is also the exit status. The cod
 - Root privileges
 - EROFS support in the running kernel (`erofs` in `/proc/filesystems`)
 - 2GB free space on target
-- LevitateOS live ISO (or `--rootfs /path/to/filesystem.erofs`)
-
-## Building
-
-```bash
-cargo build --release
-```
-
-## License
-
-MIT OR Apache-2.0
+- A LevitateOS, EmberOS or AcornOS live ISO (or `--rootfs /path/to/filesystem.erofs`)
 
 ## Recipe and deployment
 
@@ -241,7 +247,8 @@ authority.
 Apply records its request, target filesystem identity and completed commands in
 `/var/lib/recsetup/apply.json`, under a separate apply lock. Passwords are never
 stored, so the passwords step always runs and every run of a request that sets
-passwords needs `--passwords-stdin`. A new request is weighed against the saved
+passwords needs `--passwords-stdin`. A password under 8 characters is set, and
+apply's result warns that it is weak. A new request is weighed against the saved
 one by these rules, in order:
 
 1. Saved for another filesystem, or in another format version: refused (remove
@@ -267,3 +274,21 @@ one by these rules, in order:
 `recsetup plan` shows the same decision before anything runs: a refusal is the
 plan's `progress` field (code, message, remediation), not a failed plan, so a
 front end still reads the steps.
+
+## Building
+
+recstrap is built inside the LevitateOS repository, with the crates it shares (Linux x86_64, Rust 1.93 or newer):
+
+```sh
+git clone --recurse-submodules https://github.com/LevitateOS/LevitateOS.git
+cd LevitateOS
+cargo build --release -p recstrap
+```
+
+This makes four programs in `target/release/`: `recstrap`, `recchroot`, `recfstab` and `recsetup`.
+
+## License
+
+MIT OR Apache-2.0, at your choice: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).
+
+One file is not ours: `src/bin/recsetup/kbd-model-map`, the table that matches console keymaps to desktop keyboard layouts, comes from [systemd](https://github.com/systemd/systemd) (`src/locale/kbd-model-map`) and is licensed LGPL-2.1-or-later ([text](LICENSES/LGPL-2.1.txt)). It is built into the `recsetup` program.

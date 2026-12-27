@@ -72,8 +72,9 @@ pub enum StrapEvent {
         /// The size of its regular files.
         total_bytes: u64,
     },
-    /// Copied so far: entries counted from the copy, bytes from the target's
-    /// filesystem (allocated space, so it can run past `total_bytes`).
+    /// Copied so far: entries, and bytes of file data. The last one gives what
+    /// the target's filesystem gained (allocated space, so it can run past
+    /// `total_bytes`).
     Progress { entries: u64, bytes: u64 },
     /// The copy finished; the extracted system is being checked.
     Verify,

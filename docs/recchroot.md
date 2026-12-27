@@ -67,7 +67,7 @@ Every failure prints an `E0NN` code; the number is also the exit status. The cod
 ## Protected Paths
 
 The host system directories recchroot refuses are `PROTECTED_PATHS` in
-`src/guard.rs`.
+[`target-root/src/lib.rs`](../target-root/src/lib.rs).
 
 ## Requirements
 
@@ -77,10 +77,8 @@ The host system directories recchroot refuses are `PROTECTED_PATHS` in
 
 ## Building
 
-```bash
-cargo build --release
-```
+recchroot is built together with the other install tools: see [Building](../README.md#building).
 
 ## License
 
-MIT OR Apache-2.0
+MIT OR Apache-2.0.
