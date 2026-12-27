@@ -181,9 +181,12 @@ fn run(command: Commands, json: bool) -> Result<ExitCode> {
         Commands::X11Keyboard { root, keymap } => {
             let root = open_root(&root, true)?;
             match target::x11_layout(&root, &keymap)? {
-                Some((layout, variant)) => {
+                Some((layout, variant, switch)) => {
                     let mut argv = vec![plan::SETUP_PROGRAM.to_string(), "x11-keyboard".to_string(), layout.clone()];
-                    argv.extend(variant.clone());
+                    if variant.is_some() || switch.is_some() {
+                        argv.push(variant.clone().unwrap_or_default());
+                    }
+                    argv.extend(switch);
                     apply::chroot(&root, argv)?;
                     match variant {
                         Some(variant) => println!("recsetup: the desktop's keyboard layout is {layout} ({variant})"),
@@ -191,7 +194,8 @@ fn run(command: Commands, json: bool) -> Result<ExitCode> {
                     }
                 }
                 None => println!(
-                    "recsetup: no X11 keyboard layout matches the keymap '{keymap}'; the desktop keeps its default (us)"
+                    "{}no X11 keyboard layout matches the keymap '{keymap}'; the desktop keeps its default (us)",
+                    apply::STEP_WARNING
                 ),
             }
             Ok(ExitCode::SUCCESS)

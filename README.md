@@ -34,8 +34,8 @@ describes the extracted system. List setup choices as text with
 `recsetup inspect --root /mnt --list timezones` (also `locales`, `keymaps`,
 `shells`, `groups`, `users`, or `services`). `recsetup plan` previews commands;
 `recsetup apply` runs them and prints a line to stderr as each step starts
-(`recsetup: step 3/12: ...`), also with `--json`, where stdout stays the single
-result. Every tool's `--help` includes usage examples.
+(`recsetup: step 3/12: ...`) and passes on what the step writes to stderr as it
+arrives, also with `--json`, where stdout stays the single result. Every tool's `--help` includes usage examples.
 
 With `--json`, each stdout line is one event: `start` (the image's entry count and
 size, once it is mounted and counted), `progress` (entries copied, counted from
@@ -47,10 +47,16 @@ its size, the target's free space). A failure prints the shared error document (
 [`src/output.rs`](src/output.rs), with JSON Schemas in `docs/schemas/` written by
 `cargo xtask gen`.
 
-The empty-target check (6) passes a target whose only contents are `lost+found`
-and empty filesystems mounted inside it, so the layout disk-plan (recpart) mounts
-at `/mnt`, `/mnt/boot` and `/mnt/var` counts as empty. A file anywhere on those
-inner filesystems does not.
+The empty-target check (6) passes a target whose only contents are `lost+found`,
+empty filesystems mounted inside it and the folders that only lead to them, so
+the layout disk-plan (recpart) mounts at `/mnt`, `/mnt/boot` and `/mnt/var`
+counts as empty. A file anywhere on those inner filesystems does not. The
+installed system's `/home` is a link to `var/home`, so a separate home partition
+is mounted at `/mnt/var/home`.
+
+Folders on the other filesystems mounted in the target get their owner,
+permissions and attributes from the image like all others; only a FAT filesystem
+(the EFI system partition) cannot hold them.
 
 ## What recstrap Does
 
@@ -163,11 +169,21 @@ cache**, every plan starts with the software step, in three commands:
    target's root effects recipe once.
 3. `rm -rf <target>/var/tmp/recipe-parts`: the installed system never keeps the cache.
 
+A later plan runs them again while a set recipe is missing, or while the target
+has `usr/lib/recipe/effects-due` (Recipe's mark that the root's effects recipe
+failed or was cut off; the same install then does only that). Otherwise the
+software step is left out, and only the removal of downloads or a work folder an
+earlier run left in the target is planned.
+
 The software step comes before the accounts (users join the groups the software
 brings) and before the boot step (on A/B both roots get it); a medium without a
 default set installs the base system alone. The desktop's keyboard layout is
 looked up in the target when its step runs (`recsetup x11-keyboard`), after the
-software step brought the keyboard data.
+software step brought the keyboard data. systemd's `kbd-model-map` names the
+layout for a console keymap: the target's, or the copy recsetup carries
+(`src/bin/recsetup/kbd-model-map`, LGPL-2.1-or-later) on a system without
+systemd. A keymap with two layouts also gets the key that switches between them;
+one that matches no layout is a warning in apply's result.
 Both read what the system is from the distro profile in its `/etc/os-release`
 (the `REC_*` fields the builder writes: package backend, init system, libc,
 privilege tool, desktop, kernel line), never by probing for programs; a target

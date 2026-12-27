@@ -85,6 +85,19 @@ fn is_passwords(step: &Step) -> bool {
     matches!(&step.action, Action::Chroot { passwords: true, .. })
 }
 
+/// The setting a command writes, for those where the last value replaces the
+/// one before.
+fn setting(command: &str) -> Option<&str> {
+    if command.starts_with("recsetup x11-keyboard ") {
+        return Some("x11-keyboard");
+    }
+    let mut words = command.split_once(" -- ")?.1.split_whitespace();
+    if words.next() != Some(SETUP_PROGRAM) {
+        return None;
+    }
+    words.next().filter(|name| ["timezone", "locale", "formats", "keymap", "hostname", "autologin"].contains(name))
+}
+
 /// What the finished commands of the saved request did, read from the commands
 /// themselves (`recchroot <root> -- <program> <args>`).
 #[derive(Default)]
@@ -200,6 +213,11 @@ impl Progress {
     }
     pub fn completed(&mut self, step: &Step) -> Result<()> {
         if !self.saved.completed.contains(&step.command) {
+            // An earlier value of the same setting is no longer in the target:
+            // asking for it again has to run again.
+            if let Some(name) = setting(&step.command) {
+                self.saved.completed.retain(|command| setting(command) != Some(name));
+            }
             self.saved.completed.push(step.command.clone());
             self.save()?;
         }

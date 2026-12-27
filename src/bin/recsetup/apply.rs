@@ -57,6 +57,9 @@ pub struct ApplyOptions {
     pub passwords_stdin: bool,
 }
 
+/// A line of a step's stdout that the result repeats as a warning.
+pub const STEP_WARNING: &str = "recsetup: warning: ";
+
 /// Run the plan. On failure the result still lists every step, and the
 /// error is returned beside it.
 pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
@@ -133,8 +136,12 @@ pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
         // One line on stderr as each step starts, in every output mode, so a long step
         // (copying root A to root B) is not silent; stdout stays the result alone.
         eprintln!("recsetup: step {}/{}: {} ...", step.index, plan.steps.len(), step.description);
-        match run(&plan.root, step, passwords.as_deref()) {
+        match run(&plan.root, step, passwords.as_deref(), plan.target.profile.has_desktop()) {
             Ok(out) => {
+                // A step that succeeded can still have something to tell.
+                if let Some((_, stdout, _)) = &out {
+                    warnings.extend(stdout.lines().filter_map(|l| l.strip_prefix(STEP_WARNING)).map(str::to_string));
+                }
                 match progress.as_mut().unwrap().completed(step) {
                     Ok(())=>records.push(record(step,Status::Done,out)),
                     Err(e)=>{records.push(record(step,Status::Failed,out));failure=Some(e);},
@@ -238,7 +245,8 @@ pub fn chroot(root: &Root, argv: Vec<String>) -> Result<()> {
     }
 }
 
-fn run(root: &Root, step: &Step, passwords: Option<&str>) -> std::result::Result<Output, (Error, Output)> {
+/// `wifi` says whether the system has WiFi: the server variant is wired only.
+fn run(root: &Root, step: &Step, passwords: Option<&str>, wifi: bool) -> std::result::Result<Output, (Error, Output)> {
     match &step.action {
         Action::Chroot { argv, passwords: wants } => {
             // The chroot recchroot enters: the host's /proc, /sys, /dev, /run
@@ -261,7 +269,7 @@ fn run(root: &Root, step: &Step, passwords: Option<&str>) -> std::result::Result
             command.args(&argv[1..]);
             exec(command, &argv[0], None)
         }
-        Action::FetchParts { argv, env } => fetch_parts(argv, env),
+        Action::FetchParts { argv, env } => fetch_parts(argv, env, wifi),
         Action::HostScratch { argv, env, scratch } => {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             let mut command = Command::new(&argv[0]);
@@ -297,7 +305,7 @@ fn run(root: &Root, step: &Step, passwords: Option<&str>) -> std::result::Result
 
 /// `recupdate fetch-parts`. On failure it asks `fetch-parts --list` which parts are still
 /// missing, and the error says so with the way forward (the network, or `--parts-from`).
-fn fetch_parts(argv: &[String], env: &[(String, String)]) -> std::result::Result<Output, (Error, Output)> {
+fn fetch_parts(argv: &[String], env: &[(String, String)], wifi: bool) -> std::result::Result<Output, (Error, Output)> {
     let command = |list: bool| {
         let mut command = Command::new(&argv[0]);
         command.arg(&argv[1]);
@@ -333,12 +341,17 @@ fn fetch_parts(argv: &[String], env: &[(String, String)]) -> std::result::Result
         Ok(_) => "Every part is fetched already.".to_string(),
         Err(why) => format!("The list of parts could not be read either: {why}."),
     };
-    text.push_str(
-        " Way forward: connect this live session to the network (NetworkManager is running; use the \
-         network icon in the panel or nmtui), or give the folder that holds the release's parts \
-         (release.json, release.json.sig and the parts-*.tar.zst files) with --parts-from DIR, then run \
-         the same command again. Parts already fetched are kept.",
-    );
+    let wifi = if wifi {
+        ", or for WiFi run 'nmcli device wifi list' and then 'nmcli --ask device wifi connect NETWORK'"
+    } else {
+        ""
+    };
+    text.push_str(&format!(
+        " Way forward: connect this live session to the network (NetworkManager is running: plug in a \
+         network cable{wifi}), or give the folder that holds the release's parts (release.json, \
+         release.json.sig and the parts-*.tar.zst files) with --parts-from DIR, then run the same command \
+         again. Parts already fetched are kept.",
+    ));
     let error = Error::tool_failed(&argv[0], &reason).fix(text.clone());
     let (code, stdout, _) = out.unwrap_or((-1, String::new(), String::new()));
     Err((error, Some((code, stdout, format!("{reason}\n{text}\n")))))
@@ -376,11 +389,19 @@ fn exec(mut command: Command, name: &str, stdin: Option<&str>) -> std::result::R
         (Some(input), Some(mut pipe)) => pipe.write_all(input.as_bytes()),
         _ => Ok(()),
     };
-    let output = child.wait_with_output().map_err(|e| (Error::command_failed(name, e), None))?;
+    // stderr goes on to ours as it arrives, so a long step shows that it is
+    // working; it is kept for the result too. It is read beside stdout, so
+    // neither pipe fills up.
+    let pipe = child.stderr.take();
+    let (output, stderr) = std::thread::scope(|s| {
+        let passed_on = s.spawn(|| pipe.map_or_else(Vec::new, pass_on));
+        (child.wait_with_output(), passed_on.join().unwrap_or_default())
+    });
+    let output = output.map_err(|e| (Error::command_failed(name, e), None))?;
     // A signal death has no exit code: -1 in the record.
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     let failed = if !output.status.success() {
         Some(Error::tool_failed(name, &format!("{} ({})", stderr.trim(), target_root::status_text(output.status))))
     } else if let Err(e) = written {
@@ -395,4 +416,27 @@ fn exec(mut command: Command, name: &str, stdin: Option<&str>) -> std::result::R
             Some((code, stdout, stderr)),
         )),
     }
+}
+
+/// Copies `from` to stderr until it ends and returns what it carried. A stderr
+/// that cannot be written to does not stop the step.
+fn pass_on(mut from: impl Read) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let _ = std::io::stderr().write_all(&buf[..n]);
+                kept.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    // What follows, the error document included, starts on a line of its own.
+    if kept.last().is_some_and(|&b| b != b'\n') {
+        let _ = std::io::stderr().write_all(b"\n");
+    }
+    kept
 }

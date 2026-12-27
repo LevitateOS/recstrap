@@ -22,6 +22,20 @@ const COPY_BUF_SIZE: usize = 1024 * 1024;
 /// Maximum parallel copy workers (EROFS decompression + ext4 writes).
 const MAX_WORKERS: usize = 8;
 
+/// Set by a signal that asks the copy to stop.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn check_stop() -> Result<()> {
+    if STOP.load(Ordering::Relaxed) {
+        return Err(Error::extraction_failed("interrupted; the target holds only part of the system"));
+    }
+    Ok(())
+}
+
 struct DirMeta {
     rel: PathBuf,
     mode: u32,
@@ -79,6 +93,12 @@ struct Manifest {
 /// removes the mount directory on every exit path, interrupts included.
 pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64, u64)> {
     let mut session = Session::begin("recstrap")?;
+    // The session ignores these so that a child stops and it can clean up. The
+    // copy runs in this process: they stop it here, and `close` restores them.
+    for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGQUIT] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { libc::signal(sig, stop as *const () as libc::sighandler_t) };
+    }
     let mount_point = session.private_dir("recstrap-erofs")?;
 
     session.mount_image(rootfs, "erofs", &mount_point)?;
@@ -115,6 +135,7 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
     let done_bytes = AtomicU64::new(0);
 
     for dir in &manifest.dirs {
+        check_stop()?;
         let dst = target.join(&dir.rel);
         create_dir_writable(&dst)?;
         done_entries.fetch_add(1, Ordering::Relaxed);
@@ -122,10 +143,12 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
 
     // Create symlinks and special nodes before or alongside file copies.
     for sym in &manifest.symlinks {
+        check_stop()?;
         create_symlink(&mount_point.join(&sym.rel), &target.join(&sym.rel), sym)?;
         done_entries.fetch_add(1, Ordering::Relaxed);
     }
     for sp in &manifest.specials {
+        check_stop()?;
         create_special(&mount_point.join(&sp.rel), &target.join(&sp.rel), sp)?;
         done_entries.fetch_add(1, Ordering::Relaxed);
     }
@@ -146,10 +169,6 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
     let files = &manifest.files;
     let src_root = &mount_point;
 
-    let target_dev = fs::symlink_metadata(target)
-        .map_err(|e| Error::path_unresolvable(&target.to_string_lossy(), e))?
-        .dev();
-
     std::thread::scope(|s| {
         for _ in 0..workers {
             let next_idx = &next_idx;
@@ -169,7 +188,7 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
                 let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
                 let mut xattr_names = vec![0u8; 4096];
                 let mut xattr_val = vec![0u8; 4096];
-                while !failed.load(Ordering::Relaxed) {
+                while !failed.load(Ordering::Relaxed) && !STOP.load(Ordering::Relaxed) {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     if idx >= files.len() {
                         break;
@@ -214,14 +233,16 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
     if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
     }
+    check_stop()?;
 
     // Restore directory metadata bottom-up so child writes do not clobber mtime.
-    // Skip pre-mounted cross-device mountpoints (e.g., `/mnt/boot` vfat).
+    // Folders on the other filesystems mounted in the target (A/B's /var, a
+    // /home partition) get theirs too; only a FAT one (the ESP) cannot hold it.
     let mut xattr_names = vec![0u8; 4096];
     let mut xattr_val = vec![0u8; 4096];
     for dir in manifest.dirs.iter().rev() {
         let dst = target.join(&dir.rel);
-        if fs::symlink_metadata(&dst).is_ok_and(|m| m.dev() == target_dev) {
+        if !on_fat(&dst)? {
             apply_dir_meta(
                 &mount_point.join(&dir.rel),
                 &dst,
@@ -405,7 +426,7 @@ fn copy_file_work(
         .map_err(|e| Error::extraction_failed(format!("creating {}: {e}", dst_path.display())))?;
 
     loop {
-        if failed.load(Ordering::Relaxed) {
+        if failed.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed) {
             return Ok(());
         }
         let n = src
@@ -511,6 +532,22 @@ fn create_special(src: &Path, dst: &Path, sp: &SpecialWork) -> Result<()> {
     copy_xattrs_to_path(src, &c_dst, dst, &mut xattr_names, &mut xattr_val)?;
     set_path_times(&c_dst, sp.atime, sp.mtime, dst)?;
     Ok(())
+}
+
+/// Whether `path` is on a FAT filesystem, which keeps no owners or modes.
+fn on_fat(path: &Path) -> Result<bool> {
+    let c_path = c_path(path)?;
+    // SAFETY: zeroed statfs is a valid out-parameter; `c_path` is NUL-terminated.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(Error::extraction_failed(format!(
+            "statfs {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    #[allow(clippy::unnecessary_cast)] // field types vary by platform
+    Ok(stat.f_type as i64 == libc::MSDOS_SUPER_MAGIC as i64)
 }
 
 fn apply_dir_meta(

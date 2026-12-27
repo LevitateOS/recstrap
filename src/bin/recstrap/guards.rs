@@ -178,8 +178,9 @@ fn mount_point(inputs: &Inputs) -> Result<()> {
 
 /// Protects existing data from being silently overwritten. `lost+found` is
 /// ignored: a freshly formatted ext4 filesystem always has it; so are empty
-/// filesystems mounted inside the target (the layout's /boot, /var). Weakened
-/// by: ignoring hidden files, or a mount that holds files. Consequence: unrecoverable data loss.
+/// filesystems mounted inside the target (the layout's /boot, /var) and the
+/// folders that only carry them (/var/home's /var, without a /var partition).
+/// Weakened by: ignoring hidden files, or a mount that holds files. Consequence: unrecoverable data loss.
 fn empty(inputs: &Inputs) -> Result<()> {
     if holds_files(&inputs.target)? {
         return Err(Error::target_not_empty(&inputs.target_str()));
@@ -187,9 +188,10 @@ fn empty(inputs: &Inputs) -> Result<()> {
     Ok(())
 }
 
-/// Whether `dir` holds anything but `lost+found` and empty filesystems mounted
-/// on it: the layout recpart (or the guide) mounts at /mnt, /mnt/boot and
-/// /mnt/var before extraction counts as empty.
+/// Whether `dir` holds anything but `lost+found`, empty filesystems mounted
+/// in it and the folders that only lead to them: the layout recpart (or the
+/// guide) mounts at /mnt, /mnt/boot, /mnt/var and /mnt/var/home before
+/// extraction counts as empty.
 fn holds_files(dir: &Path) -> Result<bool> {
     let unresolvable = |e| Error::path_unresolvable(&dir.to_string_lossy(), e);
     let device = std::fs::metadata(dir).map_err(unresolvable)?.dev();
@@ -200,8 +202,11 @@ fn holds_files(dir: &Path) -> Result<bool> {
         }
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path).map_err(unresolvable)?;
-        let mounted_here = meta.is_dir() && meta.dev() != device;
-        if !mounted_here || holds_files(&path)? {
+        if !meta.is_dir() || holds_files(&path)? {
+            return Ok(true);
+        }
+        // An empty folder that is no mount point is somebody's own.
+        if meta.dev() == device && std::fs::read_dir(&path).map_err(unresolvable)?.next().is_none() {
             return Ok(true);
         }
     }

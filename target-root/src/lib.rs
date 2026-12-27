@@ -11,7 +11,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 
@@ -496,16 +496,25 @@ pub fn block_rdev(path: &Path) -> io::Result<u64> {
 // ---- durable writes ----
 
 /// Replace `path` so that after a crash or power loss it holds either the
-/// old or the new content: write a sibling temp file (with `mode`, when
-/// given), flush it, rename it over `path`, and flush the directory so the
-/// rename persists. (On FAT, as on the ESP, the rename itself is not
+/// old or the new content: write a new sibling temp file (with `mode`, when
+/// given, from the moment it exists), flush it, rename it over `path`, and
+/// flush the directory so the rename persists. (On FAT, as on the ESP, the rename itself is not
 /// guaranteed atomic.)
 pub fn write_durable(path: &Path, content: &[u8], mode: Option<u32>) -> io::Result<()> {
     let parent = parent_of(path)?;
     fs::create_dir_all(parent).map_err(|err| at(parent, err))?;
     let tmp = temp_sibling(path);
     let written = (|| {
-        let mut file = File::create(&tmp)?;
+        // A leftover would keep its own permissions: the file is made anew.
+        match fs::remove_file(&tmp) {
+            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode.unwrap_or(0o666))
+            .open(&tmp)?;
         file.write_all(content)?;
         if let Some(mode) = mode {
             file.set_permissions(fs::Permissions::from_mode(mode))?;

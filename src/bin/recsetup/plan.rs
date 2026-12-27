@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 pub const PLAN_SCHEMA_VERSION: u32 = 2;
 pub const SETUP_PROGRAM: &str = "/usr/libexec/recipe-system-setup";
+/// Recipe's mark in a root whose effects are still to run.
+const EFFECTS_DUE: &str = "usr/lib/recipe/effects-due";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -280,11 +282,25 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         Some(held) => target.default_set.iter().filter(|name| !held.contains(*name)).collect(),
         None => target.default_set.iter().collect(),
     };
-    if !target.default_set.is_empty() && missing.is_empty() {
+    // Recipe keeps this mark while the lists it rebuilds after a change (icons,
+    // fonts, file types) lack one: its effects failed or were cut off. The same
+    // install then does only that.
+    let effects_due = root.is_file(EFFECTS_DUE);
+    if !target.default_set.is_empty() && missing.is_empty() && !effects_due {
         notes.push(format!(
             "The default software set ({} recipes) is already installed in the target; its step is not run again",
             target.default_set.len()
         ));
+        // An install cut off after the programs were written leaves these.
+        for dir in [install_tools::FETCHED_PARTS_DIR, "/.recipe-install", "/var/lib/recipe-install"] {
+            if root.is_dir(dir.trim_start_matches('/')) {
+                b.push(
+                    Section::Software,
+                    format!("Remove what an earlier software step left in {r}{dir}"),
+                    Action::Host { argv: vec!["rm".into(), "-rf".into(), "--one-file-system".into(), format!("{r}{dir}")] },
+                );
+            }
+        }
     } else if !target.default_set.is_empty() {
         let recipes = format!("{}/recipes", install_tools::DEFAULT_SET_DIR);
         // The live medium's /var and home are in memory, too small for the

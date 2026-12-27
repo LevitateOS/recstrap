@@ -653,20 +653,29 @@ pub fn services(root: &Root, init: InitSystem) -> Result<Vec<ServiceChoice>> {
         .collect())
 }
 
-/// The X11 keyboard layout (and variant) that matches the console keymap
-/// `keymap` in the target, for a desktop system's display server, login
-/// screen and session; `None` when none matches. systemd's own table of them
-/// (`kbd-model-map`) decides where the target has it; otherwise the keymap's
-/// name, a few known renames and its base before the first `-`, whichever is
-/// a layout of the target's XKB rules.
-pub fn x11_layout(root: &Root, keymap: &str) -> Result<Option<(String, Option<String>)>> {
-    if let Some(map) = root.read("usr/share/systemd/kbd-model-map")? {
-        for line in map.lines().filter(|line| !line.trim_start().starts_with('#')) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 4 && fields[0] == keymap {
-                let variant = (fields[3] != "-").then(|| fields[3].to_string());
-                return Ok(Some((fields[1].to_string(), variant)));
-            }
+/// systemd's table of console keymaps and their X11 keyboards, for a target
+/// without systemd.
+const KBD_MODEL_MAP: &str = include_str!("kbd-model-map");
+
+/// An X11 layout (or comma list of them), its variant, and the options that
+/// switch between several layouts.
+pub type X11Layout = (String, Option<String>, Option<String>);
+
+/// The X11 keyboard layout that matches the console keymap `keymap` in the
+/// target, for a desktop system's display server, login screen and session;
+/// `None` when none matches. systemd's own table of them (`kbd-model-map`,
+/// the target's or else the copy here) decides; for a name it lacks, the
+/// keymap's name, colemak's rename and its base before the first `-`,
+/// whichever is a layout of the target's XKB rules.
+pub fn x11_layout(root: &Root, keymap: &str) -> Result<Option<X11Layout>> {
+    let map = root.read("usr/share/systemd/kbd-model-map")?;
+    for line in map.as_deref().unwrap_or(KBD_MODEL_MAP).lines().filter(|line| !line.trim_start().starts_with('#')) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 4 && fields[0] == keymap {
+            let variant = (fields[3] != "-").then(|| fields[3].to_string());
+            let switch: Vec<&str> = fields.get(4).map_or("", |o| o).split(',').filter(|o| o.starts_with("grp")).collect();
+            let switch = (!switch.is_empty()).then(|| switch.join(","));
+            return Ok(Some((fields[1].to_string(), variant, switch)));
         }
     }
     let mut rules = None;
@@ -693,20 +702,9 @@ pub fn x11_layout(root: &Root, keymap: &str) -> Result<Option<(String, Option<St
             _ => {}
         }
     }
-    const RENAMES: &[(&str, &str, Option<&str>)] = &[
-        ("uk", "gb", None),
-        ("sv-latin1", "se", None),
-        ("jp106", "jp", None),
-        ("slovene", "si", None),
-        ("croat", "hr", None),
-        ("et", "ee", None),
-        ("trq", "tr", None),
-        ("dvorak", "us", Some("dvorak")),
-        ("colemak", "us", Some("colemak")),
-    ];
     let mut candidates: Vec<(String, Option<String>)> = Vec::new();
-    if let Some((_, layout, variant)) = RENAMES.iter().find(|(name, _, _)| *name == keymap) {
-        candidates.push((layout.to_string(), variant.map(str::to_string)));
+    if keymap == "colemak" {
+        candidates.push(("us".to_string(), Some("colemak".to_string())));
     }
     candidates.push((keymap.to_string(), None));
     if let Some((base, _)) = keymap.split_once('-') {
@@ -718,5 +716,5 @@ pub fn x11_layout(root: &Root, keymap: &str) -> Result<Option<(String, Option<St
     if variant.is_none() && keymap.contains("nodeadkeys") && variants.contains(&(layout.clone(), "nodeadkeys".to_string())) {
         variant = Some("nodeadkeys".to_string());
     }
-    Ok(Some((layout, variant)))
+    Ok(Some((layout, variant, None)))
 }
