@@ -24,6 +24,8 @@ const MAX_WORKERS: usize = 8;
 
 /// Set by a signal that asks the copy to stop.
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set if the kernel lacks copy_file_range(2) (ENOSYS).
+static CFR_ENOSYS: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
@@ -186,7 +188,7 @@ pub fn extract_erofs(rootfs: &Path, target: &Path, events: bool) -> Result<(u64,
                     }
                 }
                 let _guard = WorkerGuard(active_workers);
-                let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+                let mut copy_buf = Vec::new();
                 let mut xattr_names = vec![0u8; 4096];
                 let mut xattr_val = vec![0u8; 4096];
                 while !failed.load(Ordering::Relaxed) && !STOP.load(Ordering::Relaxed) {
@@ -436,7 +438,7 @@ fn copy_file_work(
     src_root: &Path,
     dst_root: &Path,
     item: &FileWork,
-    buf: &mut [u8],
+    buf: &mut Vec<u8>,
     xattr_names: &mut Vec<u8>,
     xattr_val: &mut Vec<u8>,
     done_bytes: &AtomicU64,
@@ -457,19 +459,71 @@ fn copy_file_work(
         .open(&dst_path)
         .map_err(|e| Error::extraction_failed(format!("creating {}: {e}", dst_path.display())))?;
 
-    loop {
-        if failed.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed) {
-            return Ok(());
+    let mut done = item.size == 0;
+    if !done && !CFR_ENOSYS.load(Ordering::Relaxed) {
+        let mut copied = 0u64;
+        loop {
+            if failed.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            // SAFETY: valid open file descriptors; null offsets advance each fd offset.
+            let n = unsafe {
+                libc::copy_file_range(
+                    src.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    dst.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    COPY_BUF_SIZE,
+                    0,
+                )
+            };
+            if n > 0 {
+                let n = n as u64;
+                copied += n;
+                done_bytes.fetch_add(n, Ordering::Relaxed);
+            } else if n == 0 {
+                // Guard against filesystems that return 0 before EOF.
+                done = copied >= item.size;
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ENOSYS) => {
+                        CFR_ENOSYS.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Some(libc::EXDEV | libc::EINVAL | libc::EOPNOTSUPP) => break,
+                    _ => {
+                        return Err(Error::extraction_failed(format!(
+                            "copying {} to {}: {err}",
+                            src_path.display(),
+                            dst_path.display()
+                        )));
+                    }
+                }
+            }
         }
-        let n = src
-            .read(buf)
-            .map_err(|e| Error::extraction_failed(format!("reading {}: {e}", src_path.display())))?;
-        if n == 0 {
-            break;
+    }
+
+    if !done {
+        if buf.is_empty() {
+            buf.resize(COPY_BUF_SIZE, 0);
         }
-        dst.write_all(&buf[..n])
-            .map_err(|e| Error::extraction_failed(format!("writing {}: {e}", dst_path.display())))?;
-        done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        loop {
+            if failed.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let n = src
+                .read(buf)
+                .map_err(|e| Error::extraction_failed(format!("reading {}: {e}", src_path.display())))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .map_err(|e| Error::extraction_failed(format!("writing {}: {e}", dst_path.display())))?;
+            done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
 
     let fd = dst.as_raw_fd();

@@ -9,28 +9,83 @@
 //!
 //! This is NOT an installer. This enters chroot. That's it.
 
-use clap::Parser;
 use install_tools::error::{Code, Error, Result};
 use install_tools::session::{resolve_target, Session};
 use std::process::ExitCode;
 use target_root::{is_protected_path, is_root};
 
-#[derive(Parser)]
-#[command(name = "recchroot")]
-#[command(version)]
-#[command(about = "Enter chroot with proper bind mounts (like arch-chroot)")]
-#[command(after_help = "Examples:\n  recchroot /mnt                 Open the target's root shell\n  recchroot /mnt passwd          Set the target's root password\n  recchroot /mnt /bin/sh -c 'cat /etc/os-release'\n\nRequires root. The target's /dev, /proc, /sys and /run are prepared for the\ncommand and cleaned up when it exits. Type 'exit' to leave the target shell.")]
-struct Args {
-    /// Chroot directory (e.g., /mnt)
-    chroot_dir: String,
+const HELP: &str = "\
+Enter chroot with proper bind mounts (like arch-chroot)
 
-    /// Command to run (default: root's login shell in the target)
-    #[arg(trailing_var_arg = true)]
+Usage: recchroot <CHROOT_DIR> [COMMAND]...
+
+Arguments:
+  <CHROOT_DIR>  Chroot directory (e.g., /mnt)
+  [COMMAND]...  Command to run (default: root's login shell in the target)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Examples:
+  recchroot /mnt                 Open the target's root shell
+  recchroot /mnt passwd          Set the target's root password
+  recchroot /mnt /bin/sh -c 'cat /etc/os-release'
+
+Requires root. The target's /dev, /proc, /sys and /run are prepared for the
+command and cleaned up when it exits. Type 'exit' to leave the target shell.";
+
+struct Args {
+    chroot_dir: String,
     command: Vec<String>,
 }
 
+enum ParseOutcome {
+    Run(Args),
+    Exit(u8),
+}
+
+fn parse_args() -> ParseOutcome {
+    let mut it = std::env::args().skip(1);
+    let Some(arg) = it.next() else {
+        eprintln!("error: the following required arguments were not provided:\n  <CHROOT_DIR>\n\nUsage: recchroot <CHROOT_DIR> [COMMAND]...\n\nFor more information, try '--help'.");
+        return ParseOutcome::Exit(2);
+    };
+    let chroot_dir = match arg.as_str() {
+        "-h" | "--help" => {
+            println!("{HELP}");
+            return ParseOutcome::Exit(0);
+        }
+        "-V" | "--version" => {
+            println!("recchroot {}", env!("CARGO_PKG_VERSION"));
+            return ParseOutcome::Exit(0);
+        }
+        "--" => match it.next() {
+            Some(dir) => dir,
+            None => {
+                eprintln!("error: the following required arguments were not provided:\n  <CHROOT_DIR>\n\nUsage: recchroot <CHROOT_DIR> [COMMAND]...\n\nFor more information, try '--help'.");
+                return ParseOutcome::Exit(2);
+            }
+        },
+        other if other.starts_with('-') && other != "-" => {
+            eprintln!("error: unexpected argument '{other}' found\n\nUsage: recchroot <CHROOT_DIR> [COMMAND]...\n\nFor more information, try '--help'.");
+            return ParseOutcome::Exit(2);
+        }
+        _ => arg,
+    };
+    let mut command: Vec<String> = it.collect();
+    if command.first().map(String::as_str) == Some("--") {
+        command.remove(0);
+    }
+    ParseOutcome::Run(Args { chroot_dir, command })
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let args = match parse_args() {
+        ParseOutcome::Run(args) => args,
+        ParseOutcome::Exit(code) => return ExitCode::from(code),
+    };
+    match run(args) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("recchroot: {}", e);
@@ -39,8 +94,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<u8> {
-    let args = Args::parse();
+fn run(args: Args) -> Result<u8> {
     let root = resolve_target(&args.chroot_dir)?;
 
     // Checked on the canonical path, so a symlink to a protected path is caught.
