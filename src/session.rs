@@ -122,7 +122,14 @@ impl Session {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => return Err(Error::unsafe_mount_target(target, "it is not a regular file")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::File::create(target).map_err(|e| Error::create_failed(target, e))?;
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o644)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(target)
+                    .map_err(|e| Error::create_failed(target, e))?;
                 self.created_files.push(target.to_path_buf());
             }
             Err(e) => return Err(Error::path_unresolvable(&target.to_string_lossy(), e)),
@@ -151,7 +158,7 @@ impl Session {
             .is_block_device();
         let status = self
             .command("mount")
-            .args(["-t", fstype, "-o", if block_device { "ro" } else { "ro,loop" }])
+            .args(["-t", fstype, "-o", if block_device { "ro" } else { "ro,loop" }, "--"])
             .arg(image)
             .arg(target)
             .status()
@@ -195,8 +202,18 @@ impl Session {
 
     /// `argv` run inside the prepared chroot `root`, with the target's PATH.
     pub fn chroot_command(&self, root: &Path, argv: &[String]) -> Command {
+        use std::os::unix::ffi::OsStrExt;
         let mut command = self.command("chroot");
-        command.arg(root).args(argv).env("PATH", CHROOT_PATH);
+        let target = if root.is_absolute() {
+            root.to_path_buf()
+        } else if let Ok(canon) = fs::canonicalize(root) {
+            canon
+        } else if root.as_os_str().as_bytes().starts_with(b"-") {
+            Path::new(".").join(root)
+        } else {
+            root.to_path_buf()
+        };
+        command.arg(target).args(argv).env("PATH", CHROOT_PATH);
         command
     }
 

@@ -195,10 +195,8 @@ impl Progress {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join("apply.lock"))?;
-        if !lock.metadata()?.is_file()
-            || lock.metadata()?.uid() != 0
-            || lock.metadata()?.nlink() != 1
-        {
+        let meta = lock.metadata()?;
+        if !meta.is_file() || meta.uid() != 0 || meta.nlink() != 1 {
             return Err(fail("unsafe installation progress lock"));
         }
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {

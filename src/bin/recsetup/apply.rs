@@ -61,8 +61,42 @@ pub struct ApplyOptions {
 /// install app `system-setup` asks once more below the same length).
 const SHORT_PASSWORD: usize = 8;
 
+/// Maximum bytes read from `--passwords-stdin`.
+const MAX_PASSWORDS_BYTES: u64 = 1024 * 1024;
+
 /// A line of a step's stdout that the result repeats as a warning.
 pub const STEP_WARNING: &str = "recsetup: warning: ";
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid aligned mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+struct SecretString(String);
+
+impl SecretString {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // SAFETY: zeroing valid UTF-8 bytes with `0u8` leaves valid UTF-8.
+        unsafe { zeroize_bytes(self.0.as_bytes_mut()) };
+    }
+}
+
+struct SecretVec(Vec<u8>);
+
+impl Drop for SecretVec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
 
 /// Run the plan. On failure the result still lists every step, and the
 /// error is returned beside it.
@@ -75,7 +109,7 @@ pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
         }
     };
     let needs_passwords=plan.steps.iter().any(|step|!progress.as_ref().is_some_and(|p|p.done(step)) && matches!(&step.action,Action::Chroot{passwords:true,..}));
-    let preflight = || -> Result<Option<String>> {
+    let preflight = || -> Result<Option<SecretString>> {
         if !is_root() {
             return Err(Error::not_root().fix("run recsetup apply as root on the live system"));
         }
@@ -107,7 +141,7 @@ pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
         }
     };
 
-    for (user, password) in passwords.iter().flat_map(|p| p.lines()).filter_map(|l| l.split_once(':')) {
+    for (user, password) in passwords.iter().flat_map(|p| p.as_str().lines()).filter_map(|l| l.split_once(':')) {
         if password.chars().count() < SHORT_PASSWORD {
             warnings.push(format!("the password of {user} is weak: it has fewer than {SHORT_PASSWORD} characters"));
         }
@@ -146,7 +180,7 @@ pub fn apply(plan: Plan, opts: &ApplyOptions) -> (ApplyResult, Option<Error>) {
         // One line on stderr as each step starts, in every output mode, so a long step
         // (copying root A to root B) is not silent; stdout stays the result alone.
         eprintln!("recsetup: step {}/{}: {} ...", step.index, plan.steps.len(), step.description);
-        match run(&plan.root, step, passwords.as_deref(), plan.target.profile.has_desktop()) {
+        match run(&plan.root, step, passwords.as_ref().map(SecretString::as_str), plan.target.profile.has_desktop()) {
             Ok(out) => {
                 // A step that succeeded can still have something to tell.
                 if let Some((_, stdout, _)) = &out {
@@ -209,17 +243,29 @@ fn record(step: &Step, status: Status, out: Output) -> StepRecord {
 
 /// `name:password` lines from stdin, one for each planned account, as the
 /// chpasswd input in plan order.
-fn read_passwords(users: &[String]) -> Result<String> {
+fn read_passwords(users: &[String]) -> Result<SecretString> {
     let bad = |message: String| {
         Error::new(Code::PasswordInput, message)
             .fix(format!("pipe exactly one name:password line for each of: {}", users.join(", ")))
     };
-    let mut input = String::new();
+    let mut raw = SecretVec(Vec::new());
     std::io::stdin()
-        .read_to_string(&mut input)
+        .take(MAX_PASSWORDS_BYTES + 1)
+        .read_to_end(&mut raw.0)
         .map_err(|e| bad(format!("cannot read the passwords from stdin: {e}")))?;
-    let mut given: BTreeMap<String, String> = BTreeMap::new();
-    for line in input.lines().filter(|l| !l.is_empty()) {
+    if raw.0.len() as u64 > MAX_PASSWORDS_BYTES {
+        return Err(bad("password input on stdin exceeds the 1 MiB limit".into()));
+    }
+    let input = SecretString(match String::from_utf8(std::mem::take(&mut raw.0)) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut bad_bytes = e.into_bytes();
+            zeroize_bytes(&mut bad_bytes);
+            return Err(bad("cannot read the passwords from stdin: invalid UTF-8".into()));
+        }
+    });
+    let mut given: BTreeMap<String, SecretString> = BTreeMap::new();
+    for line in input.as_str().lines().filter(|l| !l.is_empty()) {
         let Some((name, password)) = line.split_once(':') else {
             return Err(bad("a stdin line has no ':' between the name and the password".into()));
         };
@@ -229,14 +275,17 @@ fn read_passwords(users: &[String]) -> Result<String> {
         if !users.iter().any(|u| u == name) {
             return Err(bad(format!("stdin has a password for '{name}', which the plan does not set")));
         }
-        if given.insert(name.to_string(), password.to_string()).is_some() {
+        if given.insert(name.to_string(), SecretString(password.to_string())).is_some() {
             return Err(bad(format!("stdin has two passwords for '{name}'")));
         }
     }
-    let mut out = String::new();
+    let mut out = SecretString(String::new());
     for user in users {
         let password = given.get(user).ok_or_else(|| bad(format!("stdin has no password for '{user}'")))?;
-        out.push_str(&format!("{user}:{password}\n"));
+        out.0.push_str(user);
+        out.0.push(':');
+        out.0.push_str(password.as_str());
+        out.0.push('\n');
     }
     Ok(out)
 }
@@ -281,7 +330,9 @@ fn run(root: &Root, step: &Step, passwords: Option<&str>, wifi: bool) -> std::re
         }
         Action::FetchParts { argv, env } => fetch_parts(argv, env, wifi),
         Action::HostScratch { argv, env, scratch } => {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::DirBuilderExt;
             let mut command = Command::new(&argv[0]);
             command.args(&argv[1..]).envs(env.iter().map(|(k, v)| (k, v)));
             // Recipe requires its scratch pool to be private (0700).
@@ -292,7 +343,30 @@ fn run(root: &Root, step: &Step, passwords: Option<&str>, wifi: bool) -> std::re
                 match std::fs::DirBuilder::new().mode(0o700).create(scratch) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        std::fs::set_permissions(scratch, std::fs::Permissions::from_mode(0o700))
+                        let meta = std::fs::symlink_metadata(scratch)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(std::io::Error::other(
+                                "scratch path exists and is not a non-symlink directory",
+                            ));
+                        }
+                        let c_path = CString::new(std::path::Path::new(scratch).as_os_str().as_bytes())
+                            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+                        let dfd = unsafe {
+                            libc::open(
+                                c_path.as_ptr(),
+                                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                            )
+                        };
+                        if dfd < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        let rc = unsafe { libc::fchmod(dfd, 0o700) };
+                        let err = std::io::Error::last_os_error();
+                        unsafe { libc::close(dfd) };
+                        if rc != 0 {
+                            return Err(err);
+                        }
+                        Ok(())
                     }
                     Err(e) => Err(e),
                 }
@@ -394,18 +468,25 @@ fn exec(mut command: Command, name: &str, stdin: Option<&str>) -> std::result::R
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|e| (Error::command_failed(name, e), None))?;
+    let stdin_pipe = child.stdin.take();
+    // Write stdin on a scoped thread while draining stdout and stderr, so a
+    // child producing >64 KiB of output before reading stdin EOF cannot deadlock.
     // Dropping the pipe closes it, so the child sees the end of its input.
-    let written = match (stdin, child.stdin.take()) {
-        (Some(input), Some(mut pipe)) => pipe.write_all(input.as_bytes()),
-        _ => Ok(()),
-    };
-    // stderr goes on to ours as it arrives, so a long step shows that it is
-    // working; it is kept for the result too. It is read beside stdout, so
-    // neither pipe fills up.
-    let pipe = child.stderr.take();
-    let (output, stderr) = std::thread::scope(|s| {
-        let passed_on = s.spawn(|| pipe.map_or_else(Vec::new, pass_on));
-        (child.wait_with_output(), passed_on.join().unwrap_or_default())
+    let err_pipe = child.stderr.take();
+    let (written, output, stderr) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            if let (Some(input), Some(mut pipe)) = (stdin, stdin_pipe) {
+                pipe.write_all(input.as_bytes())?;
+            }
+            Ok(())
+        });
+        let passed_on = s.spawn(|| err_pipe.map_or_else(Vec::new, pass_on));
+        let output = child.wait_with_output();
+        let stderr = passed_on.join().unwrap_or_default();
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
+        (written, output, stderr)
     });
     let output = output.map_err(|e| (Error::command_failed(name, e), None))?;
     // A signal death has no exit code: -1 in the record.

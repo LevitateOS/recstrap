@@ -90,8 +90,13 @@ pub const PROTECTED_PATHS: &[&str] = &[
 /// symlink to `/etc` is caught. Children such as `/mnt/usr` are not protected.
 pub fn is_protected_path(path: &Path) -> bool {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        let base = if path.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+        };
         let mut out = PathBuf::from("/");
-        for component in path.components() {
+        for component in base.components().chain(path.components()) {
             match component {
                 Component::ParentDir => {
                     out.pop();
@@ -113,24 +118,100 @@ pub fn is_root() -> bool {
 
 // ---- os-release and the account files ----
 
+enum RootResolve {
+    Found(PathBuf),
+    Missing,
+    TooManyHops,
+}
+
+fn resolve_inside_root(root: &Path, rel: &str) -> io::Result<RootResolve> {
+    use std::collections::VecDeque;
+    let mut pending: VecDeque<OsString> = Path::new(rel)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(p) => Some(p.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            _ => None,
+        })
+        .collect();
+    let mut resolved: Vec<OsString> = Vec::new();
+    let mut hops: usize = 0;
+
+    while let Some(part) = pending.pop_front() {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let mut candidate = root.to_path_buf();
+        for seg in &resolved {
+            candidate.push(seg);
+        }
+        candidate.push(&part);
+        match fs::read_link(&candidate) {
+            Ok(link) => {
+                if hops >= 8 {
+                    return Ok(RootResolve::TooManyHops);
+                }
+                hops += 1;
+                if link.is_absolute() {
+                    resolved.clear();
+                }
+                let mut next_parts: Vec<OsString> = Vec::new();
+                for comp in link.components() {
+                    match comp {
+                        Component::Normal(p) => next_parts.push(p.to_os_string()),
+                        Component::ParentDir => next_parts.push(OsString::from("..")),
+                        _ => {}
+                    }
+                }
+                for p in next_parts.into_iter().rev() {
+                    pending.push_front(p);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(RootResolve::Missing),
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                resolved.push(part);
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Ok(RootResolve::TooManyHops);
+            }
+            Err(err) => return Err(at(&candidate, err)),
+        }
+    }
+
+    let mut final_path = root.to_path_buf();
+    for seg in &resolved {
+        final_path.push(seg);
+    }
+    Ok(RootResolve::Found(final_path))
+}
+
 /// The os-release of the system under `root` (`etc/os-release`, else
-/// `usr/lib/os-release`); `None` when it has neither. An absolute symlink is
-/// followed inside `root`, never onto the host.
+/// `usr/lib/os-release`); `None` when it has neither. Every path component
+/// and symlink is resolved strictly inside `root`, never onto the host.
 pub fn os_release(root: &Path) -> io::Result<Option<String>> {
     for rel in ["etc/os-release", "usr/lib/os-release"] {
-        let mut path = root.join(rel);
-        for _ in 0..8 {
-            match fs::read_link(&path) {
-                Ok(link) if link.is_absolute() => {
-                    path = root.join(link.strip_prefix("/").unwrap_or(&link))
-                }
-                Ok(link) => path = path.parent().map_or(link.clone(), |dir| dir.join(&link)),
-                Err(_) => break,
-            }
-        }
-        if let Some(text) = read_optional(&path)? {
-            return Ok(Some(text));
-        }
+        let path = match resolve_inside_root(root, rel)? {
+            RootResolve::Found(p) => p,
+            RootResolve::Missing => continue,
+            RootResolve::TooManyHops => return Ok(None),
+        };
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(err) => return Err(at(&path, err)),
+        };
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|err| at(&path, err))?;
+        return Ok(Some(text));
     }
     Ok(None)
 }
@@ -202,7 +283,7 @@ pub fn run(command: &mut Command) -> io::Result<Output> {
 /// `None` when the device has no such tag (blkid's exit 2).
 pub fn blkid_tag(device: &Path, tag: &str) -> io::Result<Option<String>> {
     let mut command = Command::new("blkid");
-    command.args(["-s", tag, "-o", "value"]).arg(device);
+    command.args(["-s", tag, "-o", "value", "--"]).arg(device);
     let output = command
         .output()
         .map_err(|err| io::Error::new(err.kind(), format!("running 'blkid': {err}")))?;
@@ -227,7 +308,7 @@ pub fn blkid_tag(device: &Path, tag: &str) -> io::Result<Option<String>> {
 /// the raw device (root). `None` when the device has no such tag.
 pub fn blkid_probe_tag(device: &Path, tag: &str) -> io::Result<Option<String>> {
     let mut command = Command::new("blkid");
-    command.args(["-p", "-s", tag, "-o", "value"]).arg(device);
+    command.args(["-p", "-s", tag, "-o", "value", "--"]).arg(device);
     let output = command
         .output()
         .map_err(|err| io::Error::new(err.kind(), format!("running 'blkid': {err}")))?;
@@ -284,27 +365,28 @@ pub fn partuuid(device: &Path) -> io::Result<Option<String>> {
     Ok(blkid_tag(&backing, "PARTUUID")?.map(|value| value.to_ascii_lowercase()))
 }
 
-/// The partition behind `device`: for a device-mapper device (an open LUKS2
-/// container, whose `dm/uuid` starts with `CRYPT-`), the one device in its
-/// `slaves/`; anything else is its own backing partition.
-pub fn backing_partition(device: &Path) -> io::Result<PathBuf> {
+/// Both the canonical path of `device` and its backing partition: for a
+/// device-mapper device (an open LUKS2 container, whose `dm/uuid` starts with
+/// `CRYPT-`), `(canonical, /dev/<slave>)`; anything else returns
+/// `(canonical, canonical)`.
+pub fn backing_info(device: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let canonical = fs::canonicalize(device).map_err(|err| at(device, err))?;
     let name = match canonical.file_name() {
         Some(name) => name.to_string_lossy().into_owned(),
-        None => return Ok(canonical),
+        None => return Ok((canonical.clone(), canonical)),
     };
     let uuid = Path::new("/sys/class/block").join(&name).join("dm/uuid");
     let uuid = match read_optional(&uuid)? {
         Some(uuid) => uuid,
-        None => return Ok(canonical),
+        None => return Ok((canonical.clone(), canonical)),
     };
     if !uuid.trim_start().starts_with("CRYPT-") {
-        return Ok(canonical);
+        return Ok((canonical.clone(), canonical));
     }
     let mut slaves = dir_names(&Path::new("/sys/class/block").join(&name).join("slaves"))?;
     slaves.sort();
     match slaves.as_slice() {
-        [one] => Ok(Path::new("/dev").join(one)),
+        [one] => Ok((canonical, Path::new("/dev").join(one))),
         _ => Err(io::Error::new(
             ErrorKind::InvalidData,
             format!(
@@ -314,6 +396,13 @@ pub fn backing_partition(device: &Path) -> io::Result<PathBuf> {
             ),
         )),
     }
+}
+
+/// The partition behind `device`: for a device-mapper device (an open LUKS2
+/// container, whose `dm/uuid` starts with `CRYPT-`), the one device in its
+/// `slaves/`; anything else is its own backing partition.
+pub fn backing_partition(device: &Path) -> io::Result<PathBuf> {
+    Ok(backing_info(device)?.1)
 }
 
 /// The filesystem device of `partition`: the device-mapper device in its
@@ -346,7 +435,12 @@ pub fn block_device_bytes(device: &Path) -> io::Result<u64> {
             let sectors: u64 = text.trim().parse().map_err(|err| {
                 io::Error::new(ErrorKind::InvalidData, format!("'{}': {err}", size.display()))
             })?;
-            return Ok(sectors * 512);
+            return sectors.checked_mul(512).ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("'{}': sector count overflows u64 bytes", size.display()),
+                )
+            });
         }
     }
     File::open(&canonical)
@@ -503,18 +597,8 @@ pub fn block_rdev(path: &Path) -> io::Result<u64> {
 pub fn write_durable(path: &Path, content: &[u8], mode: Option<u32>) -> io::Result<()> {
     let parent = parent_of(path)?;
     fs::create_dir_all(parent).map_err(|err| at(parent, err))?;
-    let tmp = temp_sibling(path);
+    let (tmp, mut file) = create_temp_sibling(path, mode.unwrap_or(0o666))?;
     let written = (|| {
-        // A leftover would keep its own permissions: the file is made anew.
-        match fs::remove_file(&tmp) {
-            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-            _ => {}
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode.unwrap_or(0o666))
-            .open(&tmp)?;
         file.write_all(content)?;
         if let Some(mode) = mode {
             file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -529,8 +613,19 @@ pub fn write_durable(path: &Path, content: &[u8], mode: Option<u32>) -> io::Resu
 
 /// Copy `source` over `dest` the same way as [`write_durable`].
 pub fn copy_durable(source: &Path, dest: &Path) -> io::Result<()> {
-    let tmp = temp_sibling(dest);
-    match fs::copy(source, &tmp).and_then(|_| File::open(&tmp)?.sync_all()) {
+    let mut src = File::open(source).map_err(|err| at(source, err))?;
+    let src_mode = src.metadata().map_err(|err| at(source, err))?.permissions().mode() & 0o7777;
+    let (tmp, mut dst) = create_temp_sibling(dest, src_mode)?;
+    let copied = (|| {
+        io::copy(&mut src, &mut dst)?;
+        if let Err(err) = dst.set_permissions(fs::Permissions::from_mode(src_mode)) {
+            if err.raw_os_error() != Some(libc::EPERM) && err.raw_os_error() != Some(libc::ENOSYS) {
+                return Err(err);
+            }
+        }
+        dst.sync_all()
+    })();
+    match copied {
         Ok(()) => commit_temp(&tmp, dest),
         Err(err) => Err(discard_temp(
             &tmp,
@@ -542,7 +637,12 @@ pub fn copy_durable(source: &Path, dest: &Path) -> io::Result<()> {
 /// Flush a directory's entries. Filesystems that cannot fsync a directory
 /// (EINVAL) persist renames on their own schedule; that is all they offer.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    match File::open(dir).and_then(|d| d.sync_all()) {
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+        .and_then(|d| d.sync_all())
+    {
         Err(err) if err.raw_os_error() != Some(libc::EINVAL) => Err(at(dir, err)),
         _ => Ok(()),
     }
@@ -554,9 +654,59 @@ fn parent_of(path: &Path) -> io::Result<&Path> {
     })
 }
 
-fn temp_sibling(path: &Path) -> PathBuf {
+fn random_hex_suffix() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        // SAFETY: `bytes[filled..]` is valid writable memory of length `bytes.len() - filled`.
+        let n = unsafe {
+            libc::getrandom(
+                bytes[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                bytes.len() - filled,
+                0,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::other("getrandom returned 0 bytes"));
+        }
+        filled += n as usize;
+    }
+    let mut hex = String::with_capacity(16);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn create_temp_sibling(path: &Path, mode: u32) -> io::Result<(PathBuf, File)> {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-    path.with_file_name(format!(".{name}.tmp-{}", std::process::id()))
+    for _ in 0..16 {
+        let suffix = random_hex_suffix()?;
+        let tmp = path.with_file_name(format!(".{name}.tmp-{suffix}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(mode)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(at(&tmp, err)),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!("'{}': failed to allocate unique temp file", path.display()),
+    ))
 }
 
 /// Give the flushed file `tmp` the name `path`, on the disk when this returns.
@@ -567,12 +717,23 @@ pub fn rename_durable(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path).map_err(|err| {
         io::Error::new(err.kind(), format!("renaming '{}' to '{}': {err}", tmp.display(), path.display()))
     })?;
-    File::open(path).and_then(|file| file.sync_all()).map_err(|err| at(path, err))?;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| at(path, err))?;
     sync_dir(parent_of(path)?)
 }
 
 fn commit_temp(tmp: &Path, path: &Path) -> io::Result<()> {
-    rename_durable(tmp, path).map_err(|err| if tmp.exists() { discard_temp(tmp, err) } else { err })
+    rename_durable(tmp, path).map_err(|err| {
+        if fs::symlink_metadata(tmp).is_ok() {
+            discard_temp(tmp, err)
+        } else {
+            err
+        }
+    })
 }
 
 /// `err`, after removing the temp file; a temp file that cannot be removed

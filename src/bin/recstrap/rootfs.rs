@@ -460,8 +460,8 @@ fn copy_file_work(
         .map_err(|e| Error::extraction_failed(format!("creating {}: {e}", dst_path.display())))?;
 
     let mut done = item.size == 0;
+    let mut cfr_copied = 0u64;
     if !done && !CFR_ENOSYS.load(Ordering::Relaxed) {
-        let mut copied = 0u64;
         loop {
             if failed.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed) {
                 return Ok(());
@@ -479,11 +479,11 @@ fn copy_file_work(
             };
             if n > 0 {
                 let n = n as u64;
-                copied += n;
+                cfr_copied += n;
                 done_bytes.fetch_add(n, Ordering::Relaxed);
             } else if n == 0 {
                 // Guard against filesystems that return 0 before EOF.
-                done = copied >= item.size;
+                done = cfr_copied >= item.size;
                 break;
             } else {
                 let err = io::Error::last_os_error();
@@ -507,6 +507,19 @@ fn copy_file_work(
     }
 
     if !done {
+        if cfr_copied > 0 {
+            done_bytes.fetch_sub(cfr_copied, Ordering::Relaxed);
+            if unsafe { libc::lseek(src.as_raw_fd(), 0, libc::SEEK_SET) } < 0
+                || unsafe { libc::lseek(dst.as_raw_fd(), 0, libc::SEEK_SET) } < 0
+                || unsafe { libc::ftruncate(dst.as_raw_fd(), 0) } != 0
+            {
+                return Err(Error::extraction_failed(format!(
+                    "resetting {} after copy_file_range fallback: {}",
+                    dst_path.display(),
+                    io::Error::last_os_error()
+                )));
+            }
+        }
         if buf.is_empty() {
             buf.resize(COPY_BUF_SIZE, 0);
         }
@@ -644,23 +657,40 @@ fn apply_dir_meta(
     xattr_val: &mut Vec<u8>,
 ) -> Result<()> {
     let c_dst = c_path(dst)?;
-    if unsafe { libc::lchown(c_dst.as_ptr(), dir.uid, dir.gid) } != 0 {
+    let dfd = unsafe {
+        libc::open(
+            c_dst.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dfd < 0 {
         return Err(Error::extraction_failed(format!(
-            "lchown {}: {}",
+            "opening directory {}: {}",
             dst.display(),
             io::Error::last_os_error()
         )));
     }
-    if unsafe { libc::chmod(c_dst.as_ptr(), (dir.mode & 0o7777) as libc::mode_t) } != 0 {
-        return Err(Error::extraction_failed(format!(
-            "chmod {}: {}",
-            dst.display(),
-            io::Error::last_os_error()
-        )));
-    }
-    copy_xattrs_to_path(src, &c_dst, dst, xattr_names, xattr_val)?;
-    set_path_times(&c_dst, dir.atime, dir.mtime, dst)?;
-    Ok(())
+    let res = (|| -> Result<()> {
+        if unsafe { libc::fchown(dfd, dir.uid, dir.gid) } != 0 {
+            return Err(Error::extraction_failed(format!(
+                "fchown {}: {}",
+                dst.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        if unsafe { libc::fchmod(dfd, (dir.mode & 0o7777) as libc::mode_t) } != 0 {
+            return Err(Error::extraction_failed(format!(
+                "fchmod {}: {}",
+                dst.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        copy_xattrs_to_fd(src, dfd, dst, xattr_names, xattr_val)?;
+        set_fd_times(dfd, dir.atime, dir.mtime, dst)?;
+        Ok(())
+    })();
+    unsafe { libc::close(dfd) };
+    res
 }
 
 fn list_xattrs(c_src: &CString, src: &Path, buf: &mut Vec<u8>) -> Result<usize> {

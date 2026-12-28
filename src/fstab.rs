@@ -48,17 +48,29 @@ pub struct Entry {
 
 impl fmt::Display for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "# {}", self.origin)?;
+        writeln!(f, "# {}", escape_comment(&self.origin))?;
         writeln!(
             f,
             "{}\t{}\t{}\t{}\t0\t{}",
             escape(&self.spec),
             escape(&self.file),
-            self.fstype,
+            escape(&self.fstype),
             escape(&self.options),
             self.pass
         )
     }
+}
+
+fn escape_comment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\012"),
+            '\r' => out.push_str("\\015"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Entries for everything the target under `root_arg` needs in its fstab.
@@ -316,6 +328,20 @@ fn read_existing(path: &Path) -> Result<Vec<ExistingEntry>> {
 /// Rewrites the fstab without the lines in `dropped` (1-based, each taking the
 /// `# origin` comment line right above it), then with `entries` appended.
 fn write_fstab(path: &Path, dropped: &BTreeSet<u32>, entries: &[Entry]) -> Result<()> {
+    // An existing fstab keeps its mode (refusing symlinks); a new one gets 0644.
+    let mode = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Error::create_failed(
+                    path,
+                    std::io::Error::new(ErrorKind::InvalidInput, "refusing to overwrite symlink"),
+                ));
+            }
+            std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => 0o644,
+        Err(e) => return Err(Error::path_unresolvable(&path.to_string_lossy(), e)),
+    };
     let current = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
@@ -340,12 +366,6 @@ fn write_fstab(path: &Path, dropped: &BTreeSet<u32>, entries: &[Entry]) -> Resul
     for entry in entries {
         text.push_str(&entry.to_string());
     }
-    // An existing fstab keeps its mode; a new one gets the usual 0644.
-    let mode = match fs::metadata(path) {
-        Ok(meta) => std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777,
-        Err(e) if e.kind() == ErrorKind::NotFound => 0o644,
-        Err(e) => return Err(Error::path_unresolvable(&path.to_string_lossy(), e)),
-    };
     target_root::write_durable(path, text.as_bytes(), Some(mode)).map_err(|e| Error::create_failed(path, e))
 }
 
@@ -423,7 +443,7 @@ fn list_swaps() -> Result<Vec<Swap>> {
 
 /// Whole-disk ancestors of a block device (through partitions, LVM, dm-crypt).
 fn disks_of(device: &str) -> Result<BTreeSet<String>> {
-    let rows = util_linux("lsblk", &["-nrs", "-o", "NAME,TYPE", device])?;
+    let rows = util_linux("lsblk", &["-nrs", "-o", "NAME,TYPE", "--", device])?;
     Ok(rows
         .into_iter()
         .filter_map(|fields| match fields.as_slice() {
@@ -490,20 +510,19 @@ fn identifier(device: &str, id_type: IdType) -> Result<String> {
     // it is what the initramfs mounts. The mapping's own PARTUUID names
     // nothing; its backing partition's does.
     let path = Path::new(device);
-    let backing = target_root::backing_partition(path)
+    let (canonical, backing) = target_root::backing_info(path)
         .map_err(|e| Error::identifier_unavailable(device, "PARTUUID").fix(e.to_string()))?;
-    let canonical = target_root::canonical(path)
-        .map_err(|e| Error::identifier_unavailable(device, "PARTUUID").fix(e.to_string()))?
-        .unwrap_or_else(|| path.to_path_buf());
     if backing != canonical {
-        let uuid = target_root::partuuid(&backing)
+        let uuid = target_root::blkid_tag(&backing, "PARTUUID")
             .map_err(|e| Error::identifier_unavailable(device, "PARTUUID").fix(e.to_string()))?
+            .map(|v| v.to_ascii_lowercase())
             .ok_or_else(|| Error::identifier_unavailable(device, "PARTUUID"))?;
         return Ok(format!("/dev/mapper/{}", mapper_name(&uuid)));
     }
     let tag = id_type.tag();
     let value = match id_type {
-        IdType::Partuuid => target_root::partuuid(path),
+        IdType::Partuuid => target_root::blkid_tag(&backing, "PARTUUID")
+            .map(|opt| opt.map(|v| v.to_ascii_lowercase())),
         _ => target_root::blkid_tag(path, tag),
     }
     .map_err(|e| Error::identifier_unavailable(device, tag).fix(e.to_string()))?

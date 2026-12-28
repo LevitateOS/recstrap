@@ -238,11 +238,31 @@ pub struct RequestFlags {
 
 impl RequestFlags {
     pub fn into_request(self) -> Result<SetupRequest> {
+        const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
         let mut request = match &self.request {
             Some(path) => {
-                let text = std::fs::read_to_string(path).map_err(|e| {
+                use std::io::Read;
+                let file = std::fs::File::open(path).map_err(|e| {
                     Error::new(Code::InvalidRequest, format!("cannot read request '{}': {e}", path.display()))
                         .fix("pass the path of a readable JSON request file")
+                })?;
+                let mut raw = Vec::new();
+                file.take(MAX_REQUEST_BYTES + 1)
+                    .read_to_end(&mut raw)
+                    .map_err(|e| {
+                        Error::new(Code::InvalidRequest, format!("cannot read request '{}': {e}", path.display()))
+                            .fix("pass the path of a readable JSON request file")
+                    })?;
+                if raw.len() as u64 > MAX_REQUEST_BYTES {
+                    return Err(Error::new(
+                        Code::InvalidRequest,
+                        format!("request '{}' exceeds the 4 MiB size limit", path.display()),
+                    )
+                    .fix("pass a JSON request file of at most 4 MiB"));
+                }
+                let text = String::from_utf8(raw).map_err(|e| {
+                    Error::new(Code::InvalidRequest, format!("cannot read request '{}': {e}", path.display()))
+                        .fix("pass the path of a readable UTF-8 JSON request file")
                 })?;
                 serde_json::from_str(&text).map_err(|e| {
                     Error::new(Code::InvalidRequest, format!("request '{}' is not valid: {e}", path.display()))

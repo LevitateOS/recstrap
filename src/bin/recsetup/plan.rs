@@ -267,6 +267,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                 "-d".into(),
                 "-m".into(),
                 "0755".into(),
+                "--".into(),
                 format!("{r}/var/home"),
             ],
         },
@@ -297,7 +298,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                 b.push(
                     Section::Software,
                     format!("Remove what an earlier software step left in {r}{dir}"),
-                    Action::Host { argv: vec!["rm".into(), "-rf".into(), "--one-file-system".into(), format!("{r}{dir}")] },
+                    Action::Host { argv: vec!["rm".into(), "-rf".into(), "--one-file-system".into(), "--".into(), format!("{r}{dir}")] },
                 );
             }
         }
@@ -397,7 +398,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         b.push(
             Section::Software,
             "Remove the fetched package parts from the target disk",
-            Action::Host { argv: vec!["rm".into(), "-rf".into(), "--one-file-system".into(), parts] },
+            Action::Host { argv: vec!["rm".into(), "-rf".into(), "--one-file-system".into(), "--".into(), parts] },
         );
     }
     let machine_id = request.machine_id || request.boot.as_ref().is_some_and(|b| b.mode==InstallMode::Ab);
@@ -896,6 +897,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                             argv: vec![
                                 "cp".into(),
                                 "-a".into(),
+                                "--".into(),
                                 format!("{}/.", install_tools::AB_ONLY_TREE),
                                 format!("{r}/"),
                             ],
@@ -952,6 +954,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                             argv: vec![
                                 "cp".into(),
                                 "-a".into(),
+                                "--".into(),
                                 format!("{}/.", install_tools::MUTABLE_ONLY_TREE),
                                 format!("{r}/"),
                             ],
