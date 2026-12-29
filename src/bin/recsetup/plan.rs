@@ -279,18 +279,30 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
     // system change: Recipe writes every group with a receipt, then runs the
     // target's effects recipe (/usr/lib/recipe/effects.rhai) once, at the end.
     // On A/B it lands in root A before the boot step copies root A to root B.
+    // With it comes the app of this kind of system, when the medium has its recipe.
+    let recipes = format!("{}/recipes", install_tools::DEFAULT_SET_DIR);
+    let mut default_set = target.default_set.clone();
+    if let Some(boot) = request.boot.as_ref().filter(|_| !default_set.is_empty()) {
+        let app = match boot.mode {
+            InstallMode::Ab => install_tools::AB_APP,
+            InstallMode::Mutable => install_tools::MUTABLE_APP,
+        };
+        if Path::new(&recipes).join(format!("{app}.rhai")).is_file() {
+            default_set.push(app.to_string());
+        }
+    }
     let missing: Vec<&String> = match installed_names(&r) {
-        Some(held) => target.default_set.iter().filter(|name| !held.contains(*name)).collect(),
-        None => target.default_set.iter().collect(),
+        Some(held) => default_set.iter().filter(|name| !held.contains(*name)).collect(),
+        None => default_set.iter().collect(),
     };
     // Recipe keeps this mark while the lists it rebuilds after a change (icons,
     // fonts, file types) lack one: its effects failed or were cut off. The same
     // install then does only that.
     let effects_due = root.is_file(EFFECTS_DUE);
-    if !target.default_set.is_empty() && missing.is_empty() && !effects_due {
+    if !default_set.is_empty() && missing.is_empty() && !effects_due {
         notes.push(format!(
             "The default software set ({} recipes) is already installed in the target; its step is not run again",
-            target.default_set.len()
+            default_set.len()
         ));
         // An install cut off after the programs were written leaves these.
         for dir in [install_tools::FETCHED_PARTS_DIR, "/.recipe-install", "/var/lib/recipe-install"] {
@@ -302,8 +314,7 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                 );
             }
         }
-    } else if !target.default_set.is_empty() {
-        let recipes = format!("{}/recipes", install_tools::DEFAULT_SET_DIR);
+    } else if !default_set.is_empty() {
         // The live medium's /var and home are in memory, too small for the
         // desktop set: scratch, producer state, logs and published outputs go
         // to the target disk (/var is mounted under the target by now, on A/B
@@ -367,12 +378,12 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
         .iter()
         .map(|s| s.to_string())
         .collect();
-        argv.extend(target.default_set.iter().cloned());
+        argv.extend(default_set.iter().cloned());
         b.push(
             Section::Software,
             format!(
                 "Install the default software set through Recipe ({} recipes), from the fetched package parts, working in {scratch}",
-                target.default_set.len()
+                default_set.len()
             ),
             Action::HostScratch {
                 argv,
@@ -885,25 +896,8 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                     argv.extend(["--disk-key".into(), key.display().to_string()]);
                 }
                 // recab is in the base of every system, so root A already has
-                // it. What only an A/B system gets: the recab app's launcher and icon (on
-                // the release medium), from the live medium's A/B-only tree, and
-                // the recab-started service below, before root A is copied to
-                // root B.
-                if Path::new(install_tools::AB_ONLY_TREE).is_dir() {
-                    b.push(
-                        Section::Boot,
-                        "Copy what only an A/B system gets from the live medium (the recab app's launcher and icon)",
-                        Action::Host {
-                            argv: vec![
-                                "cp".into(),
-                                "-a".into(),
-                                "--".into(),
-                                format!("{}/.", install_tools::AB_ONLY_TREE),
-                                format!("{r}/"),
-                            ],
-                        },
-                    );
-                }
+                // it. Only an A/B system gets the recab-started service, before
+                // root A is copied to root B.
                 b.push(
                     Section::Boot,
                     "Install and enable recab's recab-started service in the A/B system",
@@ -944,23 +938,6 @@ pub fn build(root: Root, target: Target, request: SetupRequest) -> Result<Plan> 
                     erase: false,
                 });
                 argv.extend(["--root-device".into(), device.display().to_string()]);
-                // What only a mutable system gets (the Updater app's launcher and icon, on the
-                // release medium), from the live medium's mutable-only tree.
-                if Path::new(install_tools::MUTABLE_ONLY_TREE).is_dir() {
-                    b.push(
-                        Section::Boot,
-                        "Copy what only a mutable system gets from the live medium (the Updater app's launcher and icon)",
-                        Action::Host {
-                            argv: vec![
-                                "cp".into(),
-                                "-a".into(),
-                                "--".into(),
-                                format!("{}/.", install_tools::MUTABLE_ONLY_TREE),
-                                format!("{r}/"),
-                            ],
-                        },
-                    );
-                }
             }
         }
         if boot.esp_type_any {

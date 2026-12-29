@@ -8,25 +8,21 @@ pub mod guard;
 pub mod output;
 pub mod session;
 
-/// The tree on the live medium that only an A/B system gets: the A/B boot
-/// step (`recsetup --boot ab`) copies it into the target before root A is
-/// copied to root B; a mutable install never gets it. The builder fills it
-/// with the recab desktop app on the release medium.
-pub const AB_ONLY_TREE: &str = "/usr/lib/recsetup/ab-only";
-
-/// The tree on the live medium that only a mutable system gets, the mirror
-/// image of [`AB_ONLY_TREE`]: the mutable boot step (`recsetup --boot
-/// mutable`) copies it into the target; an A/B install never gets it. The
-/// builder fills it with the Updater desktop app on the release medium.
-pub const MUTABLE_ONLY_TREE: &str = "/usr/lib/recsetup/mutable-only";
-
 /// The default software set on the release medium: `list` (the group recipes
 /// of the variant's `[desktop].recipes`, one name per line, in install order)
 /// and `recipes/` (those recipes and their deps). recsetup's software step
 /// installs the list into the target through Recipe with `recipes/` as its
 /// recipes folder; a medium without it (a test ISO) installs the base alone.
+/// `recipes/` also has the release's recipes of [`AB_APP`] and [`MUTABLE_APP`],
+/// when the system has a desktop: the step adds the one that fits the install.
 /// It is on the live medium's overlay only, never in an installed system.
 pub const DEFAULT_SET_DIR: &str = "/usr/lib/recsetup/default-set";
+
+/// The app only an A/B system gets, with the default software set.
+pub const AB_APP: &str = "recab-gui";
+
+/// The app only a mutable system gets, with the default software set.
+pub const MUTABLE_APP: &str = "updater-gui";
 
 /// Recipe's offline package cache (`sha256/<hex>`), which Recipe reads before
 /// the network whenever this directory exists. The release medium no longer
