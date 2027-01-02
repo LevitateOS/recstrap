@@ -343,6 +343,7 @@ fn decide(plan: &Plan, saved: Option<Saved>, filesystem: String) -> Result<(Save
         forget_undone(&plan.root, &mut s.completed)?;
         if !overrides.restart && identity(s.request.clone()) == identity(request.clone()) {
             s.request = request;
+            s.finished = false;
             return Ok((s, Vec::new()));
         }
         return decide_changed(plan, s, request, filesystem);

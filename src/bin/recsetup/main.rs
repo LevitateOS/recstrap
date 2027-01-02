@@ -106,7 +106,17 @@ fn report_error(err: &Error, json: bool) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            if e.use_stderr() && std::env::args_os().any(|a| a == "--json") {
+                let msg = serde_json::json!({ "error": e.to_string().trim(), "code": "usage" });
+                eprintln!("{msg}");
+                return ExitCode::from(2);
+            }
+            e.exit();
+        }
+    };
     match run(cli.command, cli.json) {
         Ok(code) => code,
         Err(err) => report_error(&err, cli.json),

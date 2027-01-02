@@ -54,7 +54,17 @@ struct Args {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = match Args::try_parse() {
+        Ok(a) => a,
+        Err(e) => {
+            if e.use_stderr() && std::env::args_os().any(|a| a == "--json") {
+                let msg = serde_json::json!({ "error": e.to_string().trim(), "code": "usage" });
+                eprintln!("{msg}");
+                return ExitCode::from(2);
+            }
+            e.exit();
+        }
+    };
 
     let id_type = if args.label {
         IdType::Label

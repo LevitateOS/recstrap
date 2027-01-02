@@ -360,6 +360,19 @@ fn run(root: &Root, step: &Step, passwords: Option<&str>, wifi: bool) -> std::re
                         if dfd < 0 {
                             return Err(std::io::Error::last_os_error());
                         }
+                        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::fstat(dfd, &mut st) } != 0 {
+                            let err = std::io::Error::last_os_error();
+                            unsafe { libc::close(dfd) };
+                            return Err(err);
+                        }
+                        if st.st_uid != 0 {
+                            unsafe { libc::close(dfd) };
+                            return Err(std::io::Error::other(format!(
+                                "scratch directory exists and is owned by uid {}, not root",
+                                st.st_uid
+                            )));
+                        }
                         let rc = unsafe { libc::fchmod(dfd, 0o700) };
                         let err = std::io::Error::last_os_error();
                         unsafe { libc::close(dfd) };
